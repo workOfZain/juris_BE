@@ -14,6 +14,7 @@ from app.api.v1.logs import router as logs_router
 from app.api.v1.voice import router as voice_router
 from app.api.v1.llm import router as llm_router
 from app.api.v1.health import router as health_router
+from app.api.v1.workspace import router as workspace_router
 from app.core.config import settings
 from app.core.rate_limit import RateLimitMiddleware
 from app.core.request_size import RequestSizeLimitMiddleware
@@ -120,3 +121,5 @@ app.include_router(
     logs_router,
     prefix="/api/v1",
 )
+
+app.include_router(workspace_router, prefix="/api/v1")

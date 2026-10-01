@@ -14,8 +14,9 @@ class CreateConversationRequest(BaseModel):
 
 
 class UpdateConversationRequest(BaseModel):
-    title: str = Field(..., min_length=1, max_length=120)
+    title: str | None = Field(default=None, min_length=1, max_length=120)
     is_pinned: bool | None = None
+    matter_id: UUID | None = None
 
 
 class ConversationResponse(BaseModel):

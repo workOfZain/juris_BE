@@ -77,9 +77,18 @@ class ContractAnalysisService:
         documents: DocumentRepository,
         matters: MatterRepository,
     ) -> None:
+        self._llm = llm
         self._extractor = ClauseExtractor(llm)
         self._documents = documents
         self._matters = matters
+
+    def with_llm(self, llm: BaseLLM) -> ContractAnalysisService:
+        """Return an isolated contract-analysis service for a selected model."""
+        return ContractAnalysisService(
+            llm=llm,
+            documents=self._documents,
+            matters=self._matters,
+        )
 
     async def extract_document(
         self,

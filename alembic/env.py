@@ -21,6 +21,7 @@ from app.models.document import Document
 from app.models.activity_log import ActivityLog
 from app.models.request_log import RequestLog
 from app.models.error_log import ErrorLog
+from app.models.work_item import WorkItem
 
 config = context.config
 

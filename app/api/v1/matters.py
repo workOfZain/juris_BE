@@ -203,7 +203,14 @@ async def delete_matter(
     matter_id: UUID,
     current_user: User = Depends(get_current_active_user),
     service: MatterService = Depends(get_matter_service),
+    document_service: DocumentService = Depends(get_document_service),
 ):
+    # Remove matter and chat-scoped uploads attached to the matter before
+    # cascading its conversations, so storage files and Qdrant points do not orphan.
+    await document_service.delete_all_for_matter(
+        user_id=current_user.id,
+        matter_id=matter_id,
+    )
     await service.delete(
         current_user=current_user,
         matter_id=matter_id,

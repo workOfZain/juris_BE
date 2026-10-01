@@ -28,12 +28,12 @@ class LLMFactory:
     """Build provider adapters and wrap them in LLMGateway."""
 
     @staticmethod
-    def create() -> BaseLLM:
+    def create(*, model: str | None = None) -> BaseLLM:
         provider = settings.LLM_PROVIDER
         primary = LLMFactory._build_provider(
             provider=provider,
             base_url=settings.base_url_for_provider(provider),
-            model=settings.chat_model_for_provider(provider),
+            model=model or settings.chat_model_for_provider(provider),
             api_key=settings.api_key_for_provider(provider),
         )
         fallback = None

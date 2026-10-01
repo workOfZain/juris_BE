@@ -54,6 +54,12 @@ def get_llm() -> BaseLLM:
     return LLMFactory.create()
 
 
+@lru_cache
+def get_llm_for_model(model: str) -> BaseLLM:
+    """Reuse an adapter per allowlisted user-selectable model."""
+    return LLMFactory.create(model=model)
+
+
 # ---------------------------------------------------------------------
 # Shared Stateless Services
 # ---------------------------------------------------------------------
@@ -267,6 +273,7 @@ def get_chat_service(
 
     return ChatService(
         rag_service=rag_service,
+        llm_resolver=get_llm_for_model,
         conversation_service=conversation_service,
         memory_service=memory_service,
         prompt_context_service=prompt_context_service,
@@ -275,4 +282,3 @@ def get_chat_service(
         activity_log_service=activity_log_service,
         contract_analysis=contract_analysis,
     )
-

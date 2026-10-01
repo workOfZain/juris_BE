@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 
 # DeepSeek R1 wraps internal reasoning in think tags
 _THINK_OPEN = chr(60) + "think" + chr(62)
@@ -20,6 +21,18 @@ _INTERNAL_ANALYSIS_HEADER = re.compile(
     r"(?:^|\n)\s*(?:EVIDENCE ANALYSIS|INTERNAL ANALYSIS|REASONING NOTES?)\s*:?\s*\n",
     re.IGNORECASE,
 )
+
+_VISIBLE_ANSWER_MARKER = re.compile(
+    r"(?is)(?:final\s+answer|short\s+answer|answer|conclusion|to\s+sum\s+up|in\s+summary)\s*[:\-]\s*"
+)
+
+
+@dataclass(frozen=True)
+class ReasoningCleanupResult:
+    content: str
+    had_reasoning: bool = False
+    malformed_tags: bool = False
+    salvaged_answer: bool = False
 
 
 def _is_word_end(text: str) -> bool:
@@ -91,14 +104,47 @@ def strip_reasoning_output(text: str) -> str:
     Never expose model reasoning to the API consumer.
     Keep internal spaces, newlines, and indentation intact.
     """
+    return clean_reasoning_output(text).content
+
+
+def clean_reasoning_output(text: str) -> ReasoningCleanupResult:
+    """Clean reasoning and retain a clearly marked answer after a broken tag.
+
+    An unmatched ``<think>`` is treated as hidden reasoning. If the model has
+    nevertheless emitted an explicit answer heading inside that malformed
+    region, preserve only the text after the heading.
+    """
     if not text:
-        return ""
+        return ReasoningCleanupResult(content="")
+
+    had_reasoning = bool(
+        re.search(re.escape(_THINK_OPEN), text, re.IGNORECASE)
+        or re.search(re.escape(_THINK_CLOSE), text, re.IGNORECASE)
+        or _INTERNAL_ANALYSIS_HEADER.search(text)
+    )
+    malformed_tags = False
+    salvaged_answer = False
 
     def _replace_think_block(match: re.Match[str]) -> str:
         return "\n" if "\n" in match.group(0) else " "
 
     cleaned = _THINKING_BLOCK.sub(_replace_think_block, text)
-    cleaned = _THINKING_UNCLOSED.sub("", cleaned)
+    unclosed = _THINKING_UNCLOSED.search(cleaned)
+    if unclosed:
+        malformed_tags = True
+        hidden_tail = cleaned[unclosed.start() + len(_THINK_OPEN) :]
+        marker = _VISIBLE_ANSWER_MARKER.search(hidden_tail)
+        if marker:
+            cleaned = cleaned[: unclosed.start()] + "\n" + hidden_tail[marker.end() :]
+            salvaged_answer = True
+        else:
+            cleaned = cleaned[: unclosed.start()]
+
+    # A closing tag without an opening tag is malformed, but the surrounding
+    # answer text is still visible and should not be discarded.
+    if re.search(re.escape(_THINK_CLOSE), cleaned, re.IGNORECASE):
+        malformed_tags = True
+        cleaned = re.sub(re.escape(_THINK_CLOSE), " ", cleaned, flags=re.IGNORECASE)
 
     if _INTERNAL_ANALYSIS_HEADER.search(cleaned):
         parts = _INTERNAL_ANALYSIS_HEADER.split(cleaned, maxsplit=1)
@@ -106,7 +152,12 @@ def strip_reasoning_output(text: str) -> str:
             cleaned = parts[1]
 
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
-    return cleaned.strip("\n")
+    return ReasoningCleanupResult(
+        content=cleaned.strip("\n"),
+        had_reasoning=had_reasoning,
+        malformed_tags=malformed_tags,
+        salvaged_answer=salvaged_answer,
+    )
 
 
 class ReasoningStreamFilter:
@@ -121,6 +172,7 @@ class ReasoningStreamFilter:
     def __init__(self) -> None:
         self._buffer = ""
         self._in_think = False
+        self.had_incomplete_reasoning = False
 
     def feed(self, chunk: str) -> str:
         visible, _thinking = self.feed_parts(chunk)
@@ -151,6 +203,7 @@ class ReasoningStreamFilter:
                 if close_at < 0:
                     hold = len(close_tag) - 1
                     if flush:
+                        self.had_incomplete_reasoning = True
                         thinking.append(self._buffer)
                         self._buffer = ""
                     elif len(self._buffer) > hold:

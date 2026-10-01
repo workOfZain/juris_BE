@@ -230,6 +230,15 @@ class Settings(BaseSettings):
         "deepseek-r1:32b"
     )
 
+    # User-selectable Ollama chat models exposed by GET /llm/models.
+    # Keep this allowlist explicit so clients cannot submit arbitrary model ids.
+    OLLAMA_CHAT_MODELS: str = "deepseek-r1:32b,deepseek-r1:14b"
+
+    # Keep the smaller R1 model responsive; retry with a larger budget only
+    # when it fails to produce visible final content.
+    OLLAMA_R1_14B_NUM_PREDICT: int = 4096
+    OLLAMA_R1_14B_RETRY_NUM_PREDICT: int = 8192
+
     # Optional alias used when LLM_PROVIDER=ollama. If unset, CHAT_MODEL wins.
     OLLAMA_MODEL: str | None = None
 
@@ -527,6 +536,26 @@ class Settings(BaseSettings):
             if specific:
                 return specific
         return self.CHAT_MODEL
+
+    def available_chat_models(self) -> list[str]:
+        from app.llm.provider_config import normalize_provider
+
+        provider = normalize_provider(self.LLM_PROVIDER)
+        if provider != "ollama":
+            return [self.chat_model_for_provider(provider)]
+
+        models = [
+            item.strip()
+            for item in self.OLLAMA_CHAT_MODELS.split(",")
+            if item.strip()
+        ]
+        default = self.chat_model_for_provider(provider)
+        if default not in models:
+            models.insert(0, default)
+        return list(dict.fromkeys(models))
+
+    def is_available_chat_model(self, model: str) -> bool:
+        return model in self.available_chat_models()
 
     def base_url_for_provider(self, provider: str | None = None) -> str:
         from app.llm.provider_config import nonempty_secret, normalize_provider

@@ -284,6 +284,28 @@ class ConversationService:
 
         return conversation
 
+    async def move_to_matter(
+        self,
+        *,
+        user: User,
+        conversation_id: UUID,
+        matter_id: UUID | None,
+    ) -> Conversation:
+        conversation = await self._get_owned(user=user, conversation_id=conversation_id)
+        if matter_id is not None:
+            matter = await self.matters.get(matter_id)
+            if matter is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Matter not found.")
+            if matter.owner_id != user.id:
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You don't have permission to access this matter.")
+            conversation.matter = matter
+        else:
+            conversation.matter = None
+        conversation.matter_id = matter_id
+        await self.db.commit()
+        await self.db.refresh(conversation)
+        return conversation
+
     # ---------------------------------------------------------
     # Delete
     # ---------------------------------------------------------

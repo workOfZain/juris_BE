@@ -639,6 +639,23 @@ class DocumentService:
             document.filename,
         )
 
+    async def delete_all_for_matter(self, *, user_id, matter_id) -> None:
+        """Delete every upload attached to a matter, including chat-scoped uploads."""
+        matter = await self.matters.get(matter_id)
+        if matter is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Matter not found.")
+        if matter.owner_id != user_id:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You don't have permission to access this matter.")
+
+        documents = await self.repo.list_by_matter(matter_id)
+        for document in documents:
+            if document.owner_id != user_id:
+                continue
+            await self._delete_qdrant_vectors(document_id=str(document.id), owner_id=str(user_id))
+            self._delete_storage_file(document.storage_path)
+            await self.repo.delete(document)
+        await self.db.commit()
+
     async def _get_owned_matter_document(
         self,
         *,

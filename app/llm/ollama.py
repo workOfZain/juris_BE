@@ -14,7 +14,7 @@ from app.llm.model_capabilities import ModelCapabilities, ModelCapabilityRegistr
 from app.llm.registry import LLMAdapterRegistry
 from app.rag.reasoning_cleanup import (
     ReasoningStreamFilter,
-    strip_reasoning_output,
+    clean_reasoning_output,
 )
 from app.schemas.llm import (
     ChatCompletionRequest,
@@ -95,26 +95,25 @@ class OllamaLLM(BaseLLM):
     ) -> ChatCompletionResponse:
         predict = self._effective_num_predict(request.max_tokens)
         data = await self._chat(request, num_predict=predict)
-        parsed = self._parse_chat_payload(data)
+        parsed, response_state = self._parse_chat_payload_details(data)
 
         # R1 often exhausts the budget inside thinking and returns blank content.
         if not parsed.content.strip():
-            thinking = ((data.get("message") or {}).get("thinking") or "").strip()
+            thinking = _message_thinking(data)
             done_reason = data.get("done_reason")
-            if predict < _R1_RETRY_PREDICT:
+            retry_predict = self._retry_num_predict()
+            if predict < retry_predict:
                 logger.warning(
-                    "Ollama R1 returned empty content (done_reason=%s, "
+                    "Ollama returned no visible answer (state=%s, done_reason=%s, "
                     "predict=%s); retrying with num_predict=%s",
+                    response_state,
                     done_reason,
                     predict,
-                    _R1_RETRY_PREDICT,
+                    retry_predict,
                 )
-                data = await self._chat(request, num_predict=_R1_RETRY_PREDICT)
-                parsed = self._parse_chat_payload(data)
-                thinking = (
-                    ((data.get("message") or {}).get("thinking") or "").strip()
-                    or thinking
-                )
+                data = await self._chat(request, num_predict=retry_predict)
+                parsed, response_state = self._parse_chat_payload_details(data)
+                thinking = _message_thinking(data) or thinking
                 done_reason = data.get("done_reason") or done_reason
 
             if not parsed.content.strip():
@@ -133,16 +132,17 @@ class OllamaLLM(BaseLLM):
                         total_tokens=parsed.total_tokens,
                     )
 
-                # Soft-fail for R1 so RAG can show retrieved passages instead
-                # of a hard 503. Non-R1 models still raise.
+                logger.warning(
+                    "Ollama produced no final answer (state=%s, model=%s, "
+                    "done_reason=%s, predict=%s)",
+                    response_state,
+                    self.model_name,
+                    done_reason,
+                    max(predict, self._retry_num_predict()),
+                )
+                # Soft-fail for R1 so RAG can make one compact recovery attempt.
+                # A truly empty response remains distinguishable in this log.
                 if self._is_r1_model():
-                    logger.warning(
-                        "Ollama R1 empty content after retries "
-                        "(done_reason=%s, predict=%s); returning blank "
-                        "for RAG passage fallback",
-                        done_reason,
-                        max(predict, _R1_RETRY_PREDICT),
-                    )
                     return ChatCompletionResponse(
                         content="",
                         prompt_tokens=parsed.prompt_tokens,
@@ -150,9 +150,9 @@ class OllamaLLM(BaseLLM):
                         total_tokens=parsed.total_tokens,
                     )
                 raise LLMTransientError(
-                    "Ollama returned empty final content "
+                    f"Ollama returned no final content ({response_state}) "
                     f"(model={self.model_name}, done_reason={done_reason}, "
-                    "likely spent all tokens on reasoning). "
+                    "possibly spent all tokens on reasoning). "
                     "Increase TOKEN_RESERVED_OUTPUT_TOKENS / LLM_TIMEOUT."
                 )
 
@@ -204,21 +204,59 @@ class OllamaLLM(BaseLLM):
             raise LLMPermanentError("Malformed JSON from Ollama") from exc
 
     def _parse_chat_payload(self, data: dict) -> ChatCompletionResponse:
+        parsed, _state = self._parse_chat_payload_details(data)
+        return parsed
+
+    def _parse_chat_payload_details(
+        self, data: dict
+    ) -> tuple[ChatCompletionResponse, str]:
         message = data.get("message")
         if not isinstance(message, dict):
-            raise LLMPermanentError("Malformed Ollama response: missing message")
+            message = {}
+        raw_content = _first_text(message.get("content"))
+        # Ollama R1 may return chain-of-thought in `thinking`, with the actual
+        # response in `content`. Some compatible builds expose `final` or
+        # `answer` instead, handled above. Never treat raw thinking as answer.
+        cleanup = clean_reasoning_output(raw_content)
+        if not cleanup.content.strip():
+            for candidate in (
+                message.get("answer"),
+                message.get("final"),
+                message.get("output"),
+                data.get("response"),
+                data.get("answer"),
+                data.get("final"),
+                data.get("output"),
+            ):
+                alternate = clean_reasoning_output(_first_text(candidate))
+                if alternate.content.strip():
+                    cleanup = alternate
+                    break
+        if cleanup.malformed_tags:
+            logger.warning(
+                "Ollama response contained incomplete or unmatched reasoning tags"
+            )
+        if cleanup.salvaged_answer:
+            logger.info("Preserved explicitly marked answer after incomplete think tag")
 
-        # Newer Ollama R1 builds put CoT in message.thinking and the answer
-        # in message.content. Older builds embed <think> inside content.
-        raw_content = message.get("content")
-        if raw_content is None:
-            raw_content = ""
+        thinking = _message_thinking(data)
+        if cleanup.content.strip():
+            state = (
+                "answer_recovered_from_incomplete_reasoning"
+                if cleanup.salvaged_answer
+                else "answer"
+            )
+        elif cleanup.malformed_tags:
+            state = "malformed_reasoning_tags"
+        elif cleanup.had_reasoning or thinking:
+            state = "reasoning_only"
+        else:
+            state = "empty_response"
 
-        cleaned = strip_reasoning_output(str(raw_content))
         prompt_tokens = data.get("prompt_eval_count")
         completion_tokens = data.get("eval_count")
-        return ChatCompletionResponse(
-            content=cleaned,
+        parsed = ChatCompletionResponse(
+            content=cleanup.content,
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             total_tokens=(
@@ -227,6 +265,7 @@ class OllamaLLM(BaseLLM):
                 else None
             ),
         )
+        return parsed, state
 
     def _is_r1_model(self) -> bool:
         name = (self.model_name or "").lower()
@@ -234,9 +273,26 @@ class OllamaLLM(BaseLLM):
 
     def _effective_num_predict(self, requested: int) -> int:
         value = max(int(requested or 0), 256)
+        if self._is_14b_r1_model():
+            # RAG reserves a large generic output budget for R1. Cap the first
+            # 14B attempt so it does not spend minutes generating hidden
+            # reasoning; generate() escalates to the retry budget if needed.
+            cap = max(int(settings.OLLAMA_R1_14B_NUM_PREDICT), 256)
+            return min(value, cap)
         if self._is_r1_model():
             return max(value, _R1_MIN_PREDICT)
         return value
+
+    def _retry_num_predict(self) -> int:
+        if self._is_14b_r1_model():
+            initial = max(int(settings.OLLAMA_R1_14B_NUM_PREDICT), 256)
+            retry = max(int(settings.OLLAMA_R1_14B_RETRY_NUM_PREDICT), initial)
+            return retry
+        return _R1_RETRY_PREDICT
+
+    def _is_14b_r1_model(self) -> bool:
+        name = (self.model_name or "").lower()
+        return "deepseek" in name and "r1" in name and "14b" in name
 
     async def generate_stream(
         self,
@@ -282,7 +338,16 @@ class OllamaLLM(BaseLLM):
                     native_thinking = message.get("thinking")
                     if native_thinking:
                         yield StreamDelta(text=str(native_thinking), kind="thinking")
-                    piece = message.get("content")
+                    piece = _first_text(
+                        message.get("content"),
+                        message.get("answer"),
+                        message.get("final"),
+                        message.get("output"),
+                        event.get("response"),
+                        event.get("answer"),
+                        event.get("final"),
+                        event.get("output"),
+                    )
                     if piece:
                         visible, thinking = filter_.feed_parts(piece)
                         if thinking:
@@ -298,6 +363,12 @@ class OllamaLLM(BaseLLM):
             raise LLMTransientError(f"Ollama stream transport: {exc}") from exc
 
         leftover_visible, leftover_thinking = filter_.finish_parts()
+        if filter_.had_incomplete_reasoning:
+            logger.warning(
+                "Ollama stream ended inside an incomplete reasoning block "
+                "(model=%s)",
+                self.model_name,
+            )
         if leftover_thinking:
             yield StreamDelta(text=leftover_thinking, kind="thinking")
         if leftover_visible and leftover_visible.strip():
@@ -319,7 +390,7 @@ class OllamaLLM(BaseLLM):
 
 
 def _salvage_answer_from_thinking(thinking: str) -> str:
-    """Best-effort visible answer when R1 never left the thinking channel."""
+    """Recover only explicitly labeled answer text from a reasoning field."""
     text = (thinking or "").strip()
     if len(text) < 40:
         return ""
@@ -330,14 +401,27 @@ def _salvage_answer_from_thinking(thinking: str) -> str:
         candidate = " ".join(match.group(1).split()).strip()
         if len(candidate) >= 40:
             return candidate[:2000]
-    paragraphs = [
-        " ".join(part.split()).strip()
-        for part in re.split(r"\n\s*\n", text)
-        if part.strip()
-    ]
-    for paragraph in reversed(paragraphs):
-        if len(paragraph) >= 60 and not paragraph.lower().startswith(
-            ("i need", "i should", "let me", "the user", "wait,", "hmm")
-        ):
-            return paragraph[:2000]
+    return ""
+
+
+def _message_thinking(data: dict) -> str:
+    message = data.get("message")
+    if not isinstance(message, dict):
+        return ""
+    return _first_text(message.get("thinking"), message.get("reasoning"))
+
+
+def _first_text(*values: object) -> str:
+    for value in values:
+        if isinstance(value, str) and value.strip():
+            return value
+        if isinstance(value, list):
+            parts = [
+                item.get("text", "")
+                for item in value
+                if isinstance(item, dict) and isinstance(item.get("text"), str)
+            ]
+            combined = "".join(parts)
+            if combined.strip():
+                return combined
     return ""

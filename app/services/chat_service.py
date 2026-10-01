@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import inspect
 import logging
+from collections.abc import Callable
 
 from fastapi import HTTPException, status
 from uuid import UUID
 
 from app.models.user import User
+from app.core.config import settings
+from app.llm.base import BaseLLM
 from app.models.document import Document, DocumentScope
 
 from app.rag.legal_query_planner import LegalQueryPlanner
@@ -62,6 +65,7 @@ class ChatService:
         self,
         *,
         rag_service: RAGService,
+        llm_resolver: Callable[[str], BaseLLM] | None = None,
         conversation_service: ConversationService,
         memory_service: MemoryService,
         prompt_context_service: PromptContextService,
@@ -73,6 +77,7 @@ class ChatService:
     ) -> None:
 
         self._rag = rag_service
+        self._llm_resolver = llm_resolver
         self._conversation = conversation_service
         self._memory = memory_service
         self._context = prompt_context_service
@@ -99,6 +104,24 @@ class ChatService:
             payload.matter_id,
             payload.document_id,
         )
+
+        if payload.model and not settings.is_available_chat_model(payload.model):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="The selected chat model is not available.",
+            )
+        selected_llm = None
+        if payload.model and payload.model != self._rag.model_name:
+            if self._llm_resolver is None:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Model switching is not configured.",
+                )
+            selected_llm = self._llm_resolver(payload.model)
+        rag = self._rag.with_llm(selected_llm) if selected_llm else self._rag
+        contracts = self._contracts
+        if selected_llm is not None and contracts is not None:
+            contracts = contracts.with_llm(selected_llm)
 
         conversation = await self._conversation.get_or_create(
             user=user,
@@ -225,7 +248,7 @@ class ChatService:
             plan.sections,
         )
 
-        if self._contracts is not None and plan.task == Task.REVIEW_TABLE:
+        if contracts is not None and plan.task == Task.REVIEW_TABLE:
             if not has_uploaded_documents:
                 return await self._finish_without_llm(
                     user=user,
@@ -239,9 +262,10 @@ class ChatService:
                 conversation=conversation,
                 payload=payload,
                 created_new_conversation=created_new_conversation,
+                contract_analysis=contracts,
             )
 
-        if self._contracts is not None and plan.task == Task.PLAYBOOK_REVIEW:
+        if contracts is not None and plan.task == Task.PLAYBOOK_REVIEW:
             if not has_uploaded_documents:
                 return await self._finish_without_llm(
                     user=user,
@@ -256,9 +280,10 @@ class ChatService:
                 payload=payload,
                 document_id=document_id,
                 created_new_conversation=created_new_conversation,
+                contract_analysis=contracts,
             )
 
-        if self._contracts is not None and plan.task == Task.REDLINE:
+        if contracts is not None and plan.task == Task.REDLINE:
             if not has_uploaded_documents:
                 return await self._finish_without_llm(
                     user=user,
@@ -273,9 +298,10 @@ class ChatService:
                 payload=payload,
                 document_id=document_id,
                 created_new_conversation=created_new_conversation,
+                contract_analysis=contracts,
             )
 
-        result = await self._rag.execute(
+        result = await rag.execute(
             question=question,
             history=context.history,
             memories=context.memories,
@@ -293,10 +319,10 @@ class ChatService:
         answer = result["answer"]
         clause_cards = None
         if (
-            self._contracts is not None
+            contracts is not None
             and plan.task == Task.CONTRACT_REVIEW
         ):
-            clause_cards = await self._contracts.extract_for_chat(
+            clause_cards = await contracts.extract_for_chat(
                 user_id=user.id,
                 document_id=UUID(document_id) if document_id else None,
                 conversation_id=conversation.id,
@@ -305,7 +331,7 @@ class ChatService:
             if clause_cards is not None:
                 answer = (
                     f"{answer.rstrip()}\n\n"
-                    f"{self._contracts.cards_markdown(clause_cards)}"
+                    f"{contracts.cards_markdown(clause_cards)}"
                 )
 
         await self._conversation.save_exchange(
@@ -443,8 +469,9 @@ class ChatService:
         conversation,
         payload: ChatRequest,
         created_new_conversation: bool,
+        contract_analysis: ContractAnalysisService,
     ) -> ChatResponse:
-        table = await self._contracts.review_table(
+        table = await contract_analysis.review_table(
             user_id=user.id,
             matter_id=conversation.matter_id or payload.matter_id,
             conversation_id=conversation.id,
@@ -452,7 +479,7 @@ class ChatService:
         if not table.rows:
             answer = MISSING_DOCUMENT_REPLIES["review_table"]
         else:
-            answer = self._contracts.table_markdown(table)
+            answer = contract_analysis.table_markdown(table)
         return await self._finish_without_llm(
             user=user,
             conversation=conversation,
@@ -470,8 +497,9 @@ class ChatService:
         payload: ChatRequest,
         document_id: str | None,
         created_new_conversation: bool,
+        contract_analysis: ContractAnalysisService,
     ) -> ChatResponse:
-        review = await self._contracts.playbook_review_for_chat(
+        review = await contract_analysis.playbook_review_for_chat(
             user_id=user.id,
             document_id=UUID(document_id) if document_id else None,
             conversation_id=conversation.id,
@@ -486,7 +514,7 @@ class ChatService:
                 answer=answer,
                 created_new_conversation=created_new_conversation,
             )
-        answer = self._contracts.playbook_markdown(review)
+        answer = contract_analysis.playbook_markdown(review)
         return await self._finish_without_llm(
             user=user,
             conversation=conversation,
@@ -505,8 +533,9 @@ class ChatService:
         payload: ChatRequest,
         document_id: str | None,
         created_new_conversation: bool,
+        contract_analysis: ContractAnalysisService,
     ) -> ChatResponse:
-        redline = await self._contracts.redline_for_chat(
+        redline = await contract_analysis.redline_for_chat(
             user_id=user.id,
             document_id=UUID(document_id) if document_id else None,
             conversation_id=conversation.id,
@@ -520,7 +549,7 @@ class ChatService:
                 answer=MISSING_DOCUMENT_REPLIES["redline"],
                 created_new_conversation=created_new_conversation,
             )
-        answer = self._contracts.redline_markdown(redline)
+        answer = contract_analysis.redline_markdown(redline)
         return await self._finish_without_llm(
             user=user,
             conversation=conversation,

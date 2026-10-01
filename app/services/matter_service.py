@@ -111,10 +111,29 @@ class MatterService:
         )
 
         if payload.title is not None:
-            matter.title = payload.title.strip()
+            cleaned_title = payload.title.strip()
+            if not cleaned_title:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Matter title cannot be empty.",
+                )
+            if cleaned_title != matter.title and await self.repository.exists_by_title(current_user.id, cleaned_title):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="A matter with this title already exists.",
+                )
+            matter.title = cleaned_title
 
         if payload.description is not None:
             matter.description = payload.description
+        if payload.color is not None:
+            matter.color = payload.color
+        if payload.icon is not None:
+            matter.icon = payload.icon
+        if payload.is_pinned is not None:
+            matter.is_pinned = payload.is_pinned
+        if payload.status is not None:
+            matter.status = payload.status
 
         await self.repository.update(matter)
         await self.db.commit()

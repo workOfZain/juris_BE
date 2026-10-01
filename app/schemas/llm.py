@@ -82,6 +82,20 @@ class LLMStatusResponse(BaseModel):
     output_price_per_1m: float | None = None
 
 
+class LLMModelOption(BaseModel):
+    id: str
+    name: str
+    description: str
+    provider: str
+    is_default: bool
+
+
+class LLMModelsResponse(BaseModel):
+    provider: str
+    default_model: str
+    models: list[LLMModelOption]
+
+
 class TokenCountRequest(BaseModel):
     text: str = Field(default="", max_length=20000)
     extra_texts: list[str] = Field(default_factory=list, max_length=40)

@@ -19,6 +19,7 @@ class ChatRequest(BaseModel):
     matter_id: UUID | None = None
     conversation_id: UUID | None = None
     document_id: UUID | None = None
+    model: str | None = Field(default=None, min_length=1, max_length=200)
 
     message: str = Field(
         min_length=1,

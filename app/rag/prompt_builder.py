@@ -112,9 +112,8 @@ Rules:
   "According to the article..." / "The author argues..." /
   "The uploaded document identifies..."
 - Do NOT present document arguments as independently verified current law.
-  Wrong: "Section 54-C is a clog on judicial discretion."
-  Right: "According to the article, Section 54-C can operate as a clog
-  on judicial discretion."
+- Make the attribution explicit whenever a document states or argues a
+  legal proposition, and distinguish that claim from verified primary law.
 - Do NOT reject an answer merely because legal corpus evidence is missing.
 - Use LEGAL AUTHORITY sources only if retrieved and directly relevant.
 - Cite [Source N] inline only where a specific claim needs attribution.
@@ -309,8 +308,11 @@ or gazette.
 QUESTION COMPLEXITY: SIMPLE
 
 Write a clear, polished answer in natural professional prose (2–4 short
-paragraphs). Synthesize the retrieved sources — do NOT paste or dump raw
-document text. Use normal English spacing between words.
+paragraphs). Synthesize the retrieved sources — do NOT paste, dump, or
+lightly edit raw document text. Rewrite dense, archaic, awkward, or OCR-broken
+language as simple, grammatical sentences without changing its meaning. Use
+short sentences and familiar wording while preserving precise legal terms,
+qualifications, names, dates, and citations.
 If the evidence is an article or commentary, attribute it
 ("According to the article…") and note it is not primary statute text.
 Lead with the direct definition/answer, then briefly explain significance
@@ -491,10 +493,13 @@ Rules:
 - Do not include a separate Sources, References, or Citations section.
 - Distinguish legal authority from matter/conversation documents.
 - Do not invent statutes, sections, cases, citations, or quotes.
-- If evidence is insufficient or empty, still answer Pakistani legal
-  questions when you can, but open with a clear notice that no matching
-  document/corpus passage was found and the answer is general guidance
-  only (not concrete authority-backed advice).
+- If legal evidence is insufficient or absent, do not supply a legal rule
+  from memory. Explain what the retrieved legal authority does and does not
+  establish, and identify missing authority or facts. Document-only answers
+  may still describe retrieved document content with attribution.
+- Independently assess legal claims in the question. Do not affirm them
+  merely to agree; confirm, correct, or say they remain unverified based on
+  retrieved legal authority.
 - Stay in scope: Pakistani law, the user's case, and uploaded documents.
   Refuse programming/code, illegal how-to, and unrelated topics.
 - Be concise for simple questions; provide detail only when required.
@@ -539,10 +544,12 @@ Rules:
 - Do not include a separate Sources, References, or Citations section.
 - Distinguish legal authority from matter/conversation documents.
 - Do not invent statutes, sections, cases, citations, or quotes.
-- If evidence is insufficient or empty, still answer Pakistani legal
-  questions when you can, but open with a clear notice that no matching
-  document/corpus passage was found and the answer is general guidance
-  only (not concrete authority-backed advice).
+- When passages were retrieved, explain any relevant point they actually
+  establish and clearly state their limits. When no relevant legal authority
+  was retrieved, do not supply a rule from memory; briefly identify what the
+  available sources do not establish and what authority should be checked.
+  Do not give a generic retrieval disclaimer or direct the user to open
+  Resources when retrieved passages contain usable information.
 - Stay in scope: Pakistani law, the user's case, and uploaded documents.
   Refuse programming/code, illegal how-to, and unrelated topics.
 - Be concise for simple questions; provide detail only when required.
@@ -561,16 +568,13 @@ RETRIEVED EVIDENCE:
 No legal documents, statutes, judgments, or uploaded files were retrieved
 for this question.
 
-You MAY still answer if the question is about Pakistani law, procedure,
-legal concepts, or the user's case — using general Pakistani legal
-knowledge.
-
-Answer directly and clearly. Do NOT open with a canned disclaimer such as
-"No matching document or corpus passage was found". Do not invent case
-citations, PLD/SCMR citations, or exact quotation marks from statutes you
-cannot verify. Prefer general doctrine, named statutes when commonly known,
-and qualify uncertain points in your own words. Do not refuse solely because
-evidence is empty.
+For a question asking what Pakistani law provides, answer legal rules only
+when supported by retrieved Qdrant legal authority. Do not fill an empty
+retrieval result from model memory. Say briefly that the available legal
+sources do not establish the point and identify what authority or facts are
+needed. Do not invent case citations, section numbers, or statutory quotes.
+You may still answer a document-only question about what an uploaded
+document says, with clear attribution. Do not use a canned disclaimer.
 """
 
         grouped: dict[str, list[tuple[int, RetrievedChunk]]] = {

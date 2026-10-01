@@ -140,15 +140,15 @@ async def update_conversation(
     current_user: User = Depends(get_current_active_user),
     service: ConversationService = Depends(get_conversation_service),
 ):
-    conversation = await service.rename(
-        user=current_user,
-        conversation_id=conversation_id,
-        title=payload.title,
-    )
+    conversation = await service.get_for_user(user=current_user, conversation_id=conversation_id)
+    if payload.title is not None:
+        conversation = await service.rename(user=current_user, conversation_id=conversation_id, title=payload.title)
     if payload.is_pinned is not None:
         conversation.is_pinned = payload.is_pinned
         await service.db.commit()
         await service.db.refresh(conversation)
+    if "matter_id" in payload.model_fields_set:
+        conversation = await service.move_to_matter(user=current_user, conversation_id=conversation_id, matter_id=payload.matter_id)
 
     last = await service.messages.get_last_message(conversation.id)
     return _to_list_item(
