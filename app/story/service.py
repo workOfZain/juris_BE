@@ -1,0 +1,52 @@
+"""Story → acts → issues → concepts → section check → cases → graph."""
+
+from __future__ import annotations
+
+import time
+
+from app.llm.base import BaseLLM
+from app.rag.repository import BaseRetriever
+from app.story.extract import extract_acts
+from app.story.graph import build_graph, render_debug
+from app.story.issues import extract_issues
+from app.story.retrieve import retrieve_issues
+from app.story.schemas import StoryAnalysisResult
+
+
+class StoryAnalysisService:
+    """Isolated from RAGService. Normal chat does not call this."""
+
+    def __init__(self, *, llm: BaseLLM, retriever: BaseRetriever) -> None:
+        self._llm = llm
+        self._retriever = retriever
+
+    async def analyze(
+        self,
+        story: str,
+        *,
+        user_id: str = "story-analysis",
+    ) -> StoryAnalysisResult:
+        started = time.perf_counter()
+        acts, llm_calls = await extract_acts(self._llm, story)
+        llm_ms = (time.perf_counter() - started) * 1000
+
+        issues = extract_issues(acts)
+        retrievals, retrieval_ms = await retrieve_issues(
+            self._retriever,
+            issues,
+            user_id=user_id,
+        )
+        graph = build_graph(story, acts, issues, retrievals)
+        result = StoryAnalysisResult(
+            story=story.strip(),
+            acts=acts,
+            issues=issues,
+            retrievals=retrievals,
+            graph=graph,
+            debug_text="",
+            llm_calls=llm_calls,
+            retrieval_latency_ms=retrieval_ms,
+            llm_latency_ms=llm_ms,
+        )
+        result.debug_text = render_debug(result)
+        return result

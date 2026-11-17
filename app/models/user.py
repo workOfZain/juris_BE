@@ -3,7 +3,9 @@ from sqlalchemy.orm import relationship
 
 import enum
 
-from sqlalchemy import Boolean, Enum, String
+from datetime import date
+
+from sqlalchemy import Boolean, Date, Enum, Integer, String
 
 from app.database.base import Base, TimestampMixin, UUIDMixin
 from sqlalchemy.orm import Mapped, mapped_column
@@ -58,6 +60,25 @@ class User(UUIDMixin, TimestampMixin, Base):
         Boolean,
         default=False,
         nullable=False,
+    )
+
+    # Per-user monthly chat allowance. None uses USER_DEFAULT_TOKEN_LIMIT.
+    # The value cannot be set above PROVIDER_MONTHLY_TOKEN_LIMIT.
+    token_limit: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+    )
+
+    tokens_used: Mapped[int] = mapped_column(
+        Integer,
+        default=0,
+        server_default="0",
+        nullable=False,
+    )
+
+    token_period_start: Mapped[date | None] = mapped_column(
+        Date,
+        nullable=True,
     )
 
     # -------------------------------

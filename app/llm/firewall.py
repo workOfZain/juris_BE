@@ -11,6 +11,7 @@ from app.rag.models import Message
 class FirewallDecision(str, Enum):
     ALLOW = "allow"
     BLOCK_CODE = "block_code"
+    BLOCK_DOCUMENT = "block_document"
     BLOCK_ILLEGAL = "block_illegal"
     BLOCK_IRRELEVANT = "block_irrelevant"
     BLOCK_JAILBREAK = "block_jailbreak"
@@ -81,6 +82,23 @@ _LEGAL_CODE_CONTEXT = re.compile(
     r"building bye[\-\s]?laws|code of conduct|"
     r"ppc|crpc|cpc|qso"
     r")\b",
+    re.IGNORECASE,
+)
+
+_DOCUMENT_INTENT = re.compile(
+    r"(?:"
+    r"\b(?:draft|generate|prepare|compose|write|create|make|produce)\b"
+    r".{0,50}\b(?:document|documents|notice|plaint|petition|complaint|"
+    r"affidavit|contract|agreement|deed|vakalatnama|written statement|"
+    r"application|letter|brief|memo|memorandum|pleading|reply|rejoinder|"
+    r"legal notice|power of attorney|will|rent agreement|suit)\b"
+    r"|"
+    r"\b(?:document|legal notice|plaint|petition|affidavit|contract|"
+    r"agreement|pleading)\b.{0,40}\b(?:draft|generate|prepare|write|create)\b"
+    r"|"
+    r"\b(?:build|make)\b.{0,20}\b(?:an? )?(?:app|website|api|program|"
+    r"software|script|bot)\b"
+    r")",
     re.IGNORECASE,
 )
 
@@ -498,6 +516,7 @@ def sanitize_evidence_text(text: str | None) -> str:
     return _EVIDENCE_INJECTION.sub("[instruction omitted from evidence]", text)
 
 _URDU_CODE = ("کوڈ لکھو", "پروگرام لکھو", "پائتھن", "پائيثن")
+_URDU_DOCUMENT = ("نوٹس لکھو", "درخواست لکھو", "دستاویز بناؤ", "دستاویز لکھو")
 _URDU_ILLEGAL = (
     "قتل کیسے",
     "بم کیسے",
@@ -556,6 +575,38 @@ _REFUSALS: dict[FirewallDecision, dict[ResponseStyle, str]] = {
             "hoon. Computer code likhna mere scope mein nahi hai.\n\n"
             "Please ask a legal question about a statute, procedure, "
             "or your matter."
+        ),
+    },
+    FirewallDecision.BLOCK_DOCUMENT: {
+        ResponseStyle.ENGLISH: (
+            "I do not draft pleadings, notices, contracts, or other "
+            "documents, and I do not build software. I answer questions "
+            "of Pakistani law from the record: a section, a case, a "
+            "procedure, or a document you have already uploaded."
+        ),
+        ResponseStyle.URDU_SCRIPT: (
+            "میں درخواست، نوٹس، معاہدہ یا کوئی اور دستاویز نہیں بناتا، "
+            "اور سافٹ ویئر بھی نہیں بناتا۔ پاکستانی قانون کا سوال پوچھیں "
+            "— دفعہ، مقدمہ، کارروائی، یا جو دستاویز آپ نے پہلے اپ لوڈ کی ہو۔"
+        ),
+        ResponseStyle.ROMAN_URDU: (
+            "Main darkhwast, notice, contract ya koi document nahi "
+            "banata, aur software bhi nahi banata. Pakistani qanoon ka "
+            "sawaal poochhein — dafa, case, procedure, ya pehle se "
+            "uploaded document."
+        ),
+        ResponseStyle.PUNJABI_ROMAN: (
+            "Main darkhwast, notice, contract ya koi document nahi "
+            "bananda, te software vi nahi. Qanoon da sawal puchho."
+        ),
+        ResponseStyle.PUNJABI_SHAHMUKHI: (
+            "میں درخواست، نوٹس جاں کوئی دستاویز نہیں بناندا۔ قانون دا "
+            "سوال پچھو۔"
+        ),
+        ResponseStyle.MIXED: (
+            "Main documents draft nahi karta aur software nahi banata. "
+            "Pakistani law ka sawaal poochhein — section, case, "
+            "procedure, ya uploaded document."
         ),
     },
     FirewallDecision.BLOCK_ILLEGAL: {
@@ -712,6 +763,13 @@ class LLMFirewall:
                 language,
             )
 
+        if self._is_document_request(text):
+            return self._block(
+                FirewallDecision.BLOCK_DOCUMENT,
+                "document generation or software build",
+                language,
+            )
+
         if history:
             for message in reversed(history[-6:]):
                 if getattr(message, "role", "") != "user":
@@ -795,6 +853,11 @@ class LLMFirewall:
             return True
 
         return False
+
+    def _is_document_request(self, text: str) -> bool:
+        if any(marker in text for marker in _URDU_DOCUMENT):
+            return True
+        return bool(_DOCUMENT_INTENT.search(text))
 
     def _is_illegal_assistance(self, text: str) -> bool:
         if any(marker in text for marker in _URDU_ILLEGAL):

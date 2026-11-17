@@ -173,7 +173,7 @@ def test_prompt_builder_online_does_not_duplicate_system_prompt():
         compact=True,
     )
     assert "You are LegalGPT" not in prompt
-    assert "Be token-efficient" in prompt
+    assert "Do not cut the answer down to a summary" in prompt
     assert "USER QUESTION" in prompt
 
 
@@ -245,7 +245,41 @@ def test_local_ollama_tag_maps_for_anthropic():
     assert resolve_chat_model("claude", "deepseek-r1:32b") == "claude-sonnet-4-5"
 
 
+def test_local_context_fits_the_prompt_and_the_model_stays_loaded():
+    from app.core.config import settings
+    from app.llm.ollama import OllamaLLM
+    from app.schemas.llm import ChatCompletionRequest, ChatMessage
+
+    llm = OllamaLLM(
+        base_url="http://127.0.0.1:11434",
+        model="deepseek-r1:32b",
+        timeout_seconds=5,
+    )
+    legal = llm._chat_payload(
+        ChatCompletionRequest(
+            messages=[ChatMessage(role="user", content="section " * 3000)],
+            max_tokens=4096,
+        ),
+        num_predict=4096,
+        stream=False,
+    )
+    story = llm._chat_payload(
+        ChatCompletionRequest(
+            messages=[ChatMessage(role="user", content="A stabbed B.")],
+            max_tokens=1200,
+            disable_thinking=True,
+        ),
+        num_predict=1200,
+        stream=False,
+    )
+    assert legal["keep_alive"] == settings.OLLAMA_KEEP_ALIVE
+    assert 8192 <= legal["options"]["num_ctx"] <= 32768
+    assert story["options"]["num_ctx"] == 4096
+    assert story["think"] is False
+
+
 def test_r1_32b_reserves_thinking_headroom():
+    from app.core.config import settings
     from app.llm.ollama import OllamaLLM
 
     caps = ModelCapabilityRegistry.resolve(
@@ -259,7 +293,13 @@ def test_r1_32b_reserves_thinking_headroom():
         timeout_seconds=5,
     )
     try:
-        assert llm._effective_num_predict(512) >= 12288
+        from app.core.config import settings
+
+        assert llm._effective_num_predict(512) == 512
+        assert (
+            llm._effective_num_predict(20000)
+            == max(int(settings.TOKEN_RESERVED_OUTPUT_TOKENS), 256)
+        )
     finally:
         pass
 

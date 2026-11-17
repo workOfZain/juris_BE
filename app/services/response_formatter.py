@@ -105,9 +105,18 @@ class ResponseFormatter:
                 )
             # Resources: document-level relevance cut + optional section filter.
             # Do not dump the full retrieval limit (weak vector neighbors).
+            # Web off: keep the Qdrant documents that are close to the top hit,
+            # up to the retrieval limit. Web on: keep the short panel.
+            document_cap = (
+                settings.RETRIEVAL_LIMIT
+                if not include_web
+                else _RESOURCE_MAX_DOCUMENTS
+            )
             resource_sources = self._select_resource_sources(
                 resource_pool,
                 section_hint=section_hint,
+                max_documents=document_cap,
+                include_web=include_web,
             )
             sources = self._prepare_display_sources(
                 raw_sources,
@@ -118,7 +127,7 @@ class ResponseFormatter:
                 resource_sources,
                 include_web=include_web,
             )
-            resources = resources[:_RESOURCE_MAX_DOCUMENTS]
+            resources = resources[:document_cap]
             self._assign_relevance_percents(resources)
         else:
             sources = raw_sources
@@ -320,6 +329,8 @@ class ResponseFormatter:
         sources: list[SourceReference],
         *,
         section_hint: str | None = None,
+        max_documents: int | None = None,
+        include_web: bool = False,
     ) -> list[SourceReference]:
         """
         Pick a short document list for the Resources panel.
@@ -329,13 +340,18 @@ class ResponseFormatter:
         - Rank by best chunk score per document and drop docs far below the top.
         - Keep all evidence chunks for the selected documents.
         """
+        web_sources = [
+            source
+            for source in sources
+            if include_web and (source.source_type or "") == SourceType.WEB.value
+        ]
         pool = [
             source
             for source in sources
             if (source.source_type or "") != SourceType.WEB.value
         ]
         if not pool:
-            return []
+            return web_sources
 
         if section_hint:
             matched = [
@@ -380,6 +396,7 @@ class ResponseFormatter:
 
         selected: list[SourceReference] = []
         docs_kept = 0
+        cap = max_documents if max_documents is not None else _RESOURCE_MAX_DOCUMENTS
         for _key, score, items in ranked_docs:
             if score < threshold:
                 continue
@@ -387,8 +404,10 @@ class ResponseFormatter:
                 sorted(items, key=lambda item: item.relevance, reverse=True)
             )
             docs_kept += 1
-            if docs_kept >= _RESOURCE_MAX_DOCUMENTS:
+            if docs_kept >= cap:
                 break
+        if web_sources:
+            selected.extend(web_sources)
         return selected
 
     def _filter_sources_for_display(

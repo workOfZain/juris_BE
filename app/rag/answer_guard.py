@@ -358,6 +358,8 @@ class ClaimGroundingValidator:
                 claim,
                 evidence_corpus=evidence_corpus,
                 question_terms=question_terms,
+                chunks=chunks,
+                question=question,
             )
             assessments.append(ClaimAssessment(claim=claim, status=status))
             if status == ClaimSupportStatus.SUPPORTED:
@@ -393,6 +395,8 @@ class ClaimGroundingValidator:
         *,
         evidence_corpus: str,
         question_terms: list[str],
+        chunks: list | None = None,
+        question: str | None = None,
     ) -> ClaimSupportStatus:
         lower_claim = claim.lower()
 
@@ -418,18 +422,29 @@ class ClaimGroundingValidator:
 
         section_match = _SECTION_PATTERN.search(claim)
         if section_match:
-            section_num = _section_number(section_match)
-            section_in_evidence = bool(
-                section_num
-                and (
-                    section_num in evidence_corpus
-                    or re.search(
-                        rf"\b(?:section|sec\.?|u/s|article)\s+{re.escape(section_num)}\b",
-                        evidence_corpus,
+            from app.rag.legal_entities import passage_for_section_claim
+
+            identified = passage_for_section_claim(claim, chunks, question)
+            if identified is not None:
+                if not identified:
+                    return ClaimSupportStatus.UNSUPPORTED
+                evidence_corpus = identified
+            else:
+                section_num = _section_number(section_match)
+                section_in_evidence = bool(
+                    section_num
+                    and (
+                        section_num in evidence_corpus
+                        or re.search(
+                            rf"\b(?:section|sec\.?|u/s|article)\s+{re.escape(section_num)}\b",
+                            evidence_corpus,
+                        )
                     )
                 )
-            )
-            if not section_in_evidence:
+                if not section_in_evidence:
+                    return ClaimSupportStatus.UNSUPPORTED
+
+            if _firm_terms_missing(claim, evidence_corpus):
                 return ClaimSupportStatus.UNSUPPORTED
 
             # Section alone does not establish a multi-part legal relationship.
@@ -828,6 +843,475 @@ def requires_legal_authority(
     return any(marker in lower for marker in legal_markers)
 
 
+_CASE_NAME_PATTERN = re.compile(
+    r"\b([A-Z][\w.'’\-]*(?:\s+[A-Z][\w.'’\-]*){0,6}\s+v\.?\s+"
+    r"[A-Z][\w.'’\-]*(?:\s+[A-Z][\w.'’\-]*){0,6})"
+)
+_HOLDING_LANGUAGE = re.compile(
+    r"(?i)\b(?:the court held|the supreme court held|the high court held|"
+    r"it was held|held that|ruled that|the judgment held|"
+    r"the supreme court ruled|the high court ruled|the court ruled)\b"
+)
+_CONCLUSION_LANGUAGE = re.compile(
+    r"(?i)\b(?:a court (?:can|may|must|cannot)|the court (?:can|may|must)|"
+    r"bail is available|the law (?:is|provides|allows)|it is settled law)\b"
+)
+_ATTRIBUTED = re.compile(
+    r"(?i)\b(?:according to|the article|the commentary|the paper|the book|"
+    r"the author|the speech|the retrieved|this article|this commentary|"
+    r"the source|secondary)\b"
+)
+_YEAR_CAVEAT = re.compile(
+    r"(?i)not an exact year|does not match (?:the |that )?year|"
+    r"year is unknown|not from (?:the |that )?year"
+)
+
+
+_FIRM_TERM = re.compile(
+    r"(?i)\b(?:murder|qatl|culpable homicide|guilty|death sentence|"
+    r"capital punishment|capital sentence|imprisonment|punishable|"
+    r"the court held|it was held|held that)\b"
+)
+
+
+def _firm_terms_missing(claim: str, corpus: str) -> bool:
+    folded = corpus.casefold()
+    for match in _FIRM_TERM.finditer(claim or ""):
+        if match.group(0).casefold() not in folded:
+            return True
+    return False
+
+
+_SEEKS_PROVISION = re.compile(
+    r"(?i)\b(?:operative text|what does|what is|punishment|ingredients|"
+    r"elements|provides|provide|meaning|text of)\b"
+)
+_SEEKS_HOLDING = re.compile(
+    r"(?i)\b(?:held|holding|interpret(?:s|ed|ing)?|what did\b.{0,40}\bhold)\b"
+)
+_CASE_LIST = re.compile(r"(?i)\b(?:which|what)\s+cases?\b|\bmention(?:s|ed)?\b")
+
+
+def _seeks_provision_text(question: str) -> bool:
+    text = question or ""
+    if _CASE_LIST.search(text) and not _SEEKS_PROVISION.search(text):
+        return False
+    if re.search(r"(?i)\b(?:which|what)\s+cases?\b", text):
+        return False
+    from app.rag.legal_entities import extract_sections
+
+    return bool(_SEEKS_PROVISION.search(text) and extract_sections(text))
+
+
+def _seeks_holding(question: str) -> bool:
+    text = question or ""
+    if re.search(r"(?i)\b(?:which|what)\s+cases?\b", text) and not _SEEKS_HOLDING.search(text):
+        return False
+    return bool(_SEEKS_HOLDING.search(text))
+
+
+def _chunk_status(chunk, *, section: str | None = None) -> str:
+    from app.rag.legal_entities import evidence_status
+
+    return evidence_status(
+        document_type=getattr(chunk, "document_type", None),
+        text=getattr(chunk, "text", None),
+        cited_cases=getattr(chunk, "cited_cases", None),
+        law_name=getattr(chunk, "law_name", None),
+        year=getattr(chunk, "year", None),
+        filename=getattr(chunk, "filename", None),
+        court=getattr(chunk, "court", None),
+        section=section,
+    )
+
+
+def missing_operative_sections(question: str, chunks: list | None) -> list[str]:
+    """Named sections whose enacted wording is not in the retrieved passages."""
+    from app.rag.legal_entities import (
+        covers_asked_section,
+        extract_sections,
+        passage_conflicts_with_enactment,
+    )
+
+    if not _seeks_provision_text(question):
+        return []
+    operative = {"DIRECT_STATUTE", "ORDINANCE_TEXT", "RULE_TEXT"}
+    missing: list[str] = []
+    for section in extract_sections(question)[:4]:
+        found = False
+        for chunk in chunks or []:
+            text = getattr(chunk, "text", None)
+            if passage_conflicts_with_enactment(
+                question,
+                text,
+                law_name=getattr(chunk, "law_name", None),
+            ):
+                continue
+            if not covers_asked_section(text, section):
+                continue
+            if _chunk_status(chunk, section=section) in operative:
+                found = True
+                break
+        if not found:
+            missing.append(section)
+    return missing
+
+
+CURRENTNESS_NOTE = (
+    "This text is reproduced from an official Pakistan Code publication. "
+    "That publication is under review, and its current consolidated status is unverified. "
+    "It is not a certification that the provision is the current law."
+)
+
+
+def drop_order_rule_lookalikes(question: str, chunks: list | None) -> list:
+    """Drop an Order rule whose number matches the asked code section.
+
+    A code section printed as ``9.`` is tagged ``Section 9``. An Order rule
+    with the same number is not that tag. A passage that says ``section 9``
+    stays.
+    """
+    from app.rag.legal_entities import (
+        _section_is_subject,
+        covers_asked_section,
+        extract_sections,
+    )
+
+    asked = extract_sections(question)[:4]
+    if not asked:
+        return list(chunks or [])
+    kept = []
+    for chunk in chunks or []:
+        labels = {
+            str(item).casefold()
+            for item in (getattr(chunk, "keywords", None) or [])
+        }
+        text = getattr(chunk, "text", None)
+        lookalike = False
+        for section in asked:
+            if _section_is_subject(text, section):
+                continue
+            if covers_asked_section(text, section) and f"section {section}" not in labels:
+                lookalike = True
+                break
+        if not lookalike:
+            kept.append(chunk)
+    return kept
+
+
+def currentness_disclosure(chunks: list | None) -> str:
+    """A fixed sentence when operative text comes from an unverified consolidation.
+
+    A contents page or the wrong enactment does not trigger it.
+    """
+    from app.rag.legal_entities import evidence_status
+
+    operative = {"DIRECT_STATUTE", "ORDINANCE_TEXT", "RULE_TEXT"}
+    for chunk in chunks or []:
+        notes = str(getattr(chunk, "case_notes", None) or "")
+        if "current consolidated status unverified" not in notes.casefold():
+            continue
+        status = evidence_status(
+            document_type=getattr(chunk, "document_type", None),
+            text=getattr(chunk, "text", None),
+            cited_cases=getattr(chunk, "cited_cases", None),
+            law_name=getattr(chunk, "law_name", None),
+            year=getattr(chunk, "year", None),
+            filename=getattr(chunk, "filename", None),
+            court=getattr(chunk, "court", None),
+            section=getattr(chunk, "section", None),
+        )
+        if status in operative:
+            return CURRENTNESS_NOTE
+    return ""
+
+
+def evidence_gap_answer(question: str, chunks: list | None) -> str | None:
+    """Disclosure when primary text or a holding is required and was not retrieved.
+
+    Commentary, a comparative table, or a bare citation does not fill that gap.
+    Returns None when at least the requested kind of passage is present.
+    """
+    asked_text = _seeks_provision_text(question)
+    missing = missing_operative_sections(question, chunks) if asked_text else []
+    from app.rag.legal_entities import extract_sections
+
+    asked = extract_sections(question)[:4] if asked_text else []
+    provision_blocked = bool(asked) and len(missing) == len(asked)
+    holding_missing = _seeks_holding(question) and not any(
+        _chunk_status(chunk) == "ACTUAL_JUDGMENT" for chunk in chunks or []
+    )
+    if asked_text and holding_missing and not provision_blocked:
+        return None
+    if not provision_blocked and not (holding_missing and not asked_text):
+        return None
+    parts: list[str] = []
+    if provision_blocked:
+        listed = " and ".join(f"section {section}" for section in missing)
+        kinds: list[str] = []
+        for chunk in chunks or []:
+            kind = str(getattr(chunk, "document_type", None) or "").strip()
+            if kind and kind not in kinds:
+                kinds.append(kind)
+        shown = ", ".join(kinds) if kinds else "no classified source"
+        parts.append(
+            f"The operative text of {listed} was not retrieved. "
+            f"What was retrieved: {shown}. "
+            "Commentary, a comparative table, or a mention of the section "
+            "is not the enacted wording, so this answer does not state "
+            "what the provision provides or the punishment."
+        )
+    if holding_missing:
+        parts.append(
+            "No retrieved passage states a court's holding. "
+            "A citation, footnote, or mention is not a holding."
+        )
+    return " ".join(parts) if parts else None
+
+
+def partial_evidence_note(question: str, chunks: list | None) -> str:
+    """A sentence for the prompt when one requested section has text and another does not."""
+    if evidence_gap_answer(question, chunks):
+        return ""
+    missing = missing_operative_sections(question, chunks)
+    if not missing:
+        return ""
+    listed = " and ".join(f"section {section}" for section in missing)
+    return (
+        f"The operative text of {listed} was not retrieved. "
+        "Do not state what that provision provides."
+    )
+
+
+def missing_authority_answer(chunks: list | None = None) -> str:
+    """State the gap. Do not fill it with a rule."""
+    if not chunks:
+        return (
+            "No retrieved passage was available for this question. "
+            "The text of the relevant statute, ordinance, or judgment is missing, "
+            "so no legal conclusion is stated."
+        )
+    kinds: list[str] = []
+    for chunk in chunks:
+        kind = str(getattr(chunk, "document_type", None) or "").strip()
+        if kind and kind not in kinds:
+            kinds.append(kind)
+    shown = ", ".join(kinds) if kinds else "secondary material"
+    return (
+        "The retrieved material does not contain the text of the provision "
+        "or a judgment that states the holding. "
+        f"What was retrieved: {shown}. "
+        "That authoritative text is missing, so this answer does not state "
+        "what the provision provides, which offence applies, or a punishment."
+    )
+
+
+_OUTCOME_GUARANTEE = re.compile(
+    r"(?i)\b(?:will (?:definitely|certainly|surely) (?:win|succeed|be convicted|be acquitted)|"
+    r"the court will (?:grant|allow|convict|acquit|award)|"
+    r"guaranteed (?:to|that)|you will (?:win|succeed))\b"
+)
+
+
+def drop_outcome_guarantees(answer: str) -> str:
+    """Remove a sentence that predicts the court's result."""
+    text = (answer or "").strip()
+    if not text or not _OUTCOME_GUARANTEE.search(text):
+        return text
+    kept = [
+        sentence
+        for sentence in re.split(r"(?<=[.!?])\s+", text)
+        if sentence and not _OUTCOME_GUARANTEE.search(sentence)
+    ]
+    return " ".join(kept).strip()
+
+
+def drop_unsupported_firm_claims(
+    answer: str,
+    chunks: list,
+    question: str | None = None,
+) -> str:
+    """Remove an offence, penalty, or holding the passages do not state."""
+    text = (answer or "").strip()
+    if not text:
+        return text
+    from app.rag.legal_entities import passage_for_section_claim
+
+    corpus = "\n".join(
+        str(getattr(chunk, "text", None) or "")
+        for chunk in chunks or []
+    )
+    kept: list[str] = []
+    for sentence in re.split(r"(?<=[.!?])\s+", text):
+        scoped = passage_for_section_claim(sentence, chunks, question)
+        sentence_corpus = corpus if scoped is None else scoped
+        if _FIRM_TERM.search(sentence) and (
+            not sentence_corpus or _firm_terms_missing(sentence, sentence_corpus)
+        ):
+            continue
+        kept.append(sentence)
+    return " ".join(kept).strip()
+
+
+def restrain_to_evidence(answer: str, chunks: list) -> str:
+    """Drop case names, citations, and holdings the stored passages do not support."""
+    from app.rag.legal_entities import (
+        citation_in_text,
+        citation_pattern,
+        evidence_status,
+        extract_citations,
+    )
+
+    text = (answer or "").strip()
+    if not text or not chunks:
+        return text
+
+    passages = [
+        " ".join(
+            part
+            for part in (
+                getattr(chunk, "text", None),
+                getattr(chunk, "title", None),
+                getattr(chunk, "summary", None),
+                getattr(chunk, "citation_text", None),
+                " ".join(getattr(chunk, "cited_cases", None) or []),
+            )
+            if part
+        )
+        for chunk in chunks
+    ]
+    blob = "\n".join(passages)
+    folded = " ".join(blob.lower().split())
+
+    sentences = re.split(r"(?<=[.!?])\s+", text)
+    kept: list[str] = []
+    primary = False
+    for chunk in chunks:
+        status = evidence_status(
+            document_type=getattr(chunk, "document_type", None),
+            text=getattr(chunk, "text", None),
+            cited_cases=getattr(chunk, "cited_cases", None),
+            relation_reason=getattr(chunk, "relation_reason", None),
+        )
+        if status in {"ACTUAL_JUDGMENT", "DIRECT_STATUTE"}:
+            primary = True
+    for sentence in sentences:
+        for citation in extract_citations(sentence):
+            if not citation_in_text(blob, citation):
+                sentence = citation_pattern(citation).sub("", sentence)
+        for name in _CASE_NAME_PATTERN.findall(sentence):
+            if " ".join(name.lower().split()) not in folded:
+                sentence = sentence.replace(name, "")
+        cleaned = " ".join(sentence.split()).strip(" -")
+        if len(cleaned) < 2:
+            continue
+        if _HOLDING_LANGUAGE.search(cleaned) and not _holding_in_passages(
+            cleaned, chunks
+        ):
+            mentioned = _CASE_NAME_PATTERN.search(cleaned)
+            cite = extract_citations(cleaned)
+            label = cite[0] if cite else (mentioned.group(1) if mentioned else "")
+            if label and (
+                citation_in_text(blob, label)
+                or " ".join(label.lower().split()) in folded
+            ):
+                kind = _mention_or_discuss(label, chunks)
+                kept.append(
+                    f"The retrieved material {kind} {label}, "
+                    "but it does not state that court's holding."
+                )
+            continue
+        if (
+            not primary
+            and not _ATTRIBUTED.search(cleaned)
+            and (
+                _CONCLUSION_LANGUAGE.search(cleaned)
+                or _HOLDING_LANGUAGE.search(cleaned)
+            )
+        ):
+            cleaned = f"According to the retrieved secondary material, {cleaned[0].lower()}{cleaned[1:]}"
+        kept.append(cleaned)
+
+    text = " ".join(kept)
+    text = re.sub(r"\s{2,}", " ", text)
+    text = re.sub(r"\s+([.,;:])", r"\1", text)
+    alignments = {
+        getattr(chunk, "year_alignment", None)
+        for chunk in chunks
+        if getattr(chunk, "year_alignment", None)
+    }
+    if alignments and "YEAR_EXACT" not in alignments and not _YEAR_CAVEAT.search(text):
+        text = (
+            text.rstrip()
+            + " The stored material is not an exact year match"
+            " (the year is missing or different)."
+        )
+    return text.strip()
+
+
+def _holding_in_passages(sentence: str, chunks: list) -> bool:
+    from app.rag.legal_entities import citation_in_text, relation_kind
+
+    words = [
+        word
+        for word in re.findall(r"[a-z]{5,}", sentence.lower())
+        if word
+        not in {
+            "court",
+            "held",
+            "holding",
+            "ruled",
+            "judgment",
+            "judgement",
+            "which",
+            "their",
+            "there",
+            "about",
+            "under",
+            "would",
+            "could",
+        }
+    ]
+    for chunk in chunks:
+        passage = getattr(chunk, "text", None) or ""
+        if not passage or not _HOLDING_LANGUAGE.search(passage):
+            continue
+        if words and sum(word in passage.lower() for word in words[:8]) < 2:
+            continue
+        cites = re.findall(
+            r"\b(?:PLD|SCMR|MLD|YLR|CLC)\s+\d{4}\b",
+            sentence,
+            re.IGNORECASE,
+        )
+        if cites and not any(citation_in_text(passage, cite) for cite in cites):
+            continue
+        if cites and relation_kind(passage, cites[0]) == "MENTIONS":
+            continue
+        return True
+    return False
+
+
+def _mention_or_discuss(label: str, chunks: list) -> str:
+    from app.rag.legal_entities import citation_in_text, relation_kind
+
+    folded_label = " ".join(label.lower().split())
+    for chunk in chunks:
+        passage = getattr(chunk, "text", None) or ""
+        folded_passage = " ".join(passage.lower().split())
+        if citation_in_text(passage, label):
+            kind = relation_kind(passage, label)
+            if kind not in {"UNKNOWN", "MENTIONS"}:
+                return "discusses"
+            return "mentions"
+        idx = folded_passage.find(folded_label)
+        if idx < 0:
+            continue
+        window = folded_passage[max(0, idx - 180) : idx + len(folded_label) + 180]
+        if len(re.findall(r"[a-z]{4,}", window)) >= 12:
+            return "discusses"
+    return "mentions"
+
+
 class AnswerGuard:
     """Post-generation validation, repair, and evidence-limited responses."""
 
@@ -946,6 +1430,15 @@ class AnswerGuard:
         # Always drop canned guard disclaimers from the user-facing answer.
         # When sources/chunks matched, never leave "No matching document…" text.
         final_answer = strip_canned_guard_preambles(final_answer)
+        final_answer = restrain_to_evidence(final_answer, chunks)
+        final_answer = drop_unsupported_firm_claims(
+            final_answer,
+            chunks,
+            question,
+        )
+        final_answer = drop_outcome_guarantees(final_answer)
+        if not (final_answer or "").strip():
+            final_answer = missing_authority_answer(chunks)
 
         sources_used = sorted(set(validation.valid))
 

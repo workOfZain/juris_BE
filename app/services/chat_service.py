@@ -5,6 +5,7 @@ import logging
 from collections.abc import Callable
 
 from fastapi import HTTPException, status
+from sqlalchemy.ext.asyncio import AsyncSession
 from uuid import UUID
 
 from app.models.user import User
@@ -18,8 +19,12 @@ from app.rag.rag_service import RAGService, DOCUMENT_NOT_READY_DETAIL
 from app.schemas.chat import (
     ChatRequest,
     ChatResponse,
+    Citation,
+    RetrievalMetadataResponse,
 )
-from app.services.token_usage_service import token_usage_from_budget
+from app.schemas.llm import UserTokenQuotaResponse
+from app.services.token_usage_service import TokenUsageService, token_usage_from_budget
+from app.services.user_token_quota import UserTokenQuota
 
 from app.services.conversation_service import (
     ConversationService,
@@ -51,6 +56,11 @@ from app.services.query_router import (
     Task,
 )
 from app.services.contract_analysis_service import ContractAnalysisService
+from app.story.counsel import counsel_answer
+from app.story.detect import looks_like_incident_story
+from app.story.extract import StoryExtractionError
+from app.story.present import story_chat_text, story_citations
+from app.story.service import StoryAnalysisService
 
 
 logger = logging.getLogger(__name__)
@@ -86,6 +96,38 @@ class ChatService:
         self._documents = document_repository
         self._activity_logs = activity_log_service
         self._contracts = contract_analysis
+
+    def _user_quota(self) -> UserTokenQuota | None:
+        db = getattr(self._conversation, "db", None)
+        if not isinstance(db, AsyncSession):
+            return None
+        return UserTokenQuota(db)
+
+    def _estimate_request_tokens(self, text: str) -> int:
+        llm = getattr(self._rag, "_llm", None)
+        counter = TokenUsageService(llm)
+        counted = counter.count(text, include_system_prompt=True)
+        return counted.tokens + counter.reserved_output_tokens
+
+    async def _reserve_user_tokens(self, user: User, text: str) -> int:
+        """Count this request and stop before the model if the user is over their limit."""
+        estimate = self._estimate_request_tokens(text)
+        quota = self._user_quota()
+        if quota is not None:
+            await quota.ensure(user, estimate)
+        return estimate
+
+    async def _record_user_tokens(
+        self,
+        user: User,
+        tokens: int | None,
+    ) -> UserTokenQuotaResponse | None:
+        quota = self._user_quota()
+        spent = int(tokens or 0)
+        if quota is None or spent <= 0:
+            return None
+        snapshot = await quota.add(user, spent)
+        return UserTokenQuotaResponse(**snapshot.as_dict())
 
     async def chat(
         self,
@@ -212,6 +254,18 @@ class ChatService:
                 created_new_conversation=created_new_conversation,
             )
 
+        if not quick_action and looks_like_incident_story(question):
+            await self._reserve_user_tokens(user, question)
+            return await self._story_chat(
+                user=user,
+                rag=rag,
+                conversation=conversation,
+                payload=payload,
+                question=question,
+                created_new_conversation=created_new_conversation,
+                thinking_callback=thinking_callback,
+            )
+
         context = await self._context.build(
             user=user,
             conversation=conversation,
@@ -257,6 +311,7 @@ class ChatService:
                     answer=MISSING_DOCUMENT_REPLIES["review_table"],
                     created_new_conversation=created_new_conversation,
                 )
+            await self._reserve_user_tokens(user, question)
             return await self._review_table_chat(
                 user=user,
                 conversation=conversation,
@@ -274,6 +329,7 @@ class ChatService:
                     answer=MISSING_DOCUMENT_REPLIES["playbook_review"],
                     created_new_conversation=created_new_conversation,
                 )
+            await self._reserve_user_tokens(user, question)
             return await self._playbook_review_chat(
                 user=user,
                 conversation=conversation,
@@ -292,6 +348,7 @@ class ChatService:
                     answer=MISSING_DOCUMENT_REPLIES["redline"],
                     created_new_conversation=created_new_conversation,
                 )
+            await self._reserve_user_tokens(user, question)
             return await self._redline_chat(
                 user=user,
                 conversation=conversation,
@@ -301,6 +358,7 @@ class ChatService:
                 contract_analysis=contracts,
             )
 
+        await self._reserve_user_tokens(user, question)
         result = await rag.execute(
             question=question,
             history=context.history,
@@ -388,6 +446,10 @@ class ChatService:
             },
         )
 
+        user_quota = await self._record_user_tokens(
+            user,
+            result.get("total_tokens"),
+        )
         return ChatResponse(
             conversation_id=conversation.id,
             response=answer,
@@ -396,6 +458,7 @@ class ChatService:
             resources=result.get("resources", []),
             retrieval_metadata=result.get("retrieval_metadata"),
             grounding_status=result.get("grounding_status"),
+            user_token_quota=user_quota,
             token_usage=token_usage_from_budget(
                 (
                     result.get("retrieval_metadata").token_budget
@@ -405,6 +468,86 @@ class ChatService:
             ),
             clause_cards=clause_cards,
         )
+
+    async def _story_chat(
+        self,
+        *,
+        user: User,
+        rag: RAGService,
+        conversation,
+        payload: ChatRequest,
+        question: str,
+        created_new_conversation: bool,
+        thinking_callback=None,
+    ) -> ChatResponse:
+        """Same conversation and chat response. One search per act, then stop."""
+        if thinking_callback is not None:
+            maybe = thinking_callback("Reading each act in the story.")
+            if inspect.isawaitable(maybe):
+                await maybe
+        try:
+            story = await StoryAnalysisService(
+                llm=rag._llm,
+                retriever=rag._retriever,
+            ).analyze(question, user_id=str(user.id))
+        except StoryExtractionError as exc:
+            logger.exception("Story extraction failed user=%s", user.id)
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="The story could not be split into acts. Try sending it again.",
+            ) from exc
+
+        counsel_used = False
+        try:
+            answer = await counsel_answer(rag._llm, story)
+            counsel_used = bool(answer)
+        except Exception:
+            logger.exception("Story counsel failed user=%s", user.id)
+            answer = ""
+        if not answer:
+            answer = story_chat_text(story)
+        story_quota = await self._record_user_tokens(
+            user,
+            self._estimate_request_tokens(question) // 4
+            + TokenUsageService(getattr(self._rag, "_llm", None)).count(
+                answer,
+                include_system_prompt=False,
+            ).tokens,
+        )
+        try:
+            await self._memory.process_chat(
+                user_id=user.id,
+                matter_id=conversation.matter_id,
+                conversation_id=conversation.id,
+                question=payload.message,
+                answer=answer,
+            )
+        except Exception:
+            logger.exception("Memory update failed user=%s", user.id)
+
+        response = await self._finish_without_llm(
+            user=user,
+            conversation=conversation,
+            payload=payload,
+            answer=answer,
+            created_new_conversation=created_new_conversation,
+            citations=story_citations(story),
+            retrieval_metadata=RetrievalMetadataResponse(
+                total_selected=sum(len(item.hits) for item in story.retrievals),
+                legal_chunks=sum(len(item.hits) for item in story.retrievals),
+                query_plan={
+                    "mode": "story_analysis",
+                    "llm_calls": story.llm_calls + (1 if counsel_used else 0),
+                    "llm_latency_ms": round(story.llm_latency_ms),
+                    "retrieval_latency_ms": round(story.retrieval_latency_ms),
+                    "act_ids": [act.act_id for act in story.acts],
+                },
+            ),
+            grounding_status="preliminary",
+            story_graph=story.graph.model_dump(mode="json"),
+        )
+        response.user_token_quota = story_quota
+        return response
 
     async def _finish_without_llm(
         self,
@@ -418,6 +561,10 @@ class ChatService:
         review_table=None,
         playbook_review=None,
         redline=None,
+        citations: list[Citation] | None = None,
+        retrieval_metadata: RetrievalMetadataResponse | None = None,
+        grounding_status: str | None = None,
+        story_graph: dict | None = None,
     ) -> ChatResponse:
         await self._conversation.save_exchange(
             conversation=conversation,
@@ -456,10 +603,14 @@ class ChatService:
         return ChatResponse(
             conversation_id=conversation.id,
             response=answer,
+            citations=citations or [],
+            retrieval_metadata=retrieval_metadata,
+            grounding_status=grounding_status,
             clause_cards=clause_cards,
             review_table=review_table,
             playbook_review=playbook_review,
             redline=redline,
+            story_graph=story_graph,
         )
 
     async def _review_table_chat(
@@ -478,9 +629,11 @@ class ChatService:
         )
         if not table.rows:
             answer = MISSING_DOCUMENT_REPLIES["review_table"]
+            spent = 0
         else:
             answer = contract_analysis.table_markdown(table)
-        return await self._finish_without_llm(
+            spent = self._estimate_request_tokens(payload.message)
+        response = await self._finish_without_llm(
             user=user,
             conversation=conversation,
             payload=payload,
@@ -488,6 +641,8 @@ class ChatService:
             created_new_conversation=created_new_conversation,
             review_table=table if table.rows else None,
         )
+        response.user_token_quota = await self._record_user_tokens(user, spent)
+        return response
 
     async def _playbook_review_chat(
         self,
@@ -515,7 +670,7 @@ class ChatService:
                 created_new_conversation=created_new_conversation,
             )
         answer = contract_analysis.playbook_markdown(review)
-        return await self._finish_without_llm(
+        response = await self._finish_without_llm(
             user=user,
             conversation=conversation,
             payload=payload,
@@ -524,6 +679,11 @@ class ChatService:
             clause_cards=review.extraction,
             playbook_review=review,
         )
+        response.user_token_quota = await self._record_user_tokens(
+            user,
+            self._estimate_request_tokens(payload.message),
+        )
+        return response
 
     async def _redline_chat(
         self,
@@ -550,7 +710,7 @@ class ChatService:
                 created_new_conversation=created_new_conversation,
             )
         answer = contract_analysis.redline_markdown(redline)
-        return await self._finish_without_llm(
+        response = await self._finish_without_llm(
             user=user,
             conversation=conversation,
             payload=payload,
@@ -558,6 +718,11 @@ class ChatService:
             created_new_conversation=created_new_conversation,
             redline=redline,
         )
+        response.user_token_quota = await self._record_user_tokens(
+            user,
+            self._estimate_request_tokens(payload.message),
+        )
+        return response
 
     async def chat_stream(
         self,
@@ -582,9 +747,13 @@ class ChatService:
                     "event": "status",
                     "phase": "retrieving",
                     "detail": (
-                        "Searching the legal corpus and the internet…"
-                        if payload.web_search
-                        else "Searching the legal corpus…"
+                        "Reading the story and searching each act…"
+                        if looks_like_incident_story(payload.message)
+                        else (
+                            "Searching the legal corpus and the internet…"
+                            if payload.web_search
+                            else "Searching the legal corpus…"
+                        )
                     ),
                 }
             )
@@ -657,6 +826,7 @@ class ChatService:
                             if response.redline
                             else None
                         ),
+                        "story_graph": response.story_graph,
                     }
                 )
             except HTTPException as exc:

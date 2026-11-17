@@ -23,11 +23,13 @@ from app.schemas.llm import (
 
 logger = logging.getLogger(__name__)
 
-# DeepSeek R1 spends many tokens on hidden "thinking" before content.
-# Too-low num_predict yields empty message.content; RAG then falls back
-# to retrieved passages instead of raising a hard 503.
-_R1_MIN_PREDICT = 12288
-_R1_RETRY_PREDICT = 16384
+# A blank visible answer retries once, up to this many tokens.
+# The old 12,288 / 16,384 floor made every 32B answer spend minutes
+# on hidden thinking. The first call now uses the requested budget.
+_R1_RETRY_CEILING = 8192
+# Story calls that honor the caller's budget retry once, at most this many
+# tokens. They do not jump to the RAG retry budget.
+_HONORED_RETRY_CAP = 4096
 
 _THINKING_ANSWER_MARKERS = (
     re.compile(
@@ -93,7 +95,11 @@ class OllamaLLM(BaseLLM):
         self,
         request: ChatCompletionRequest,
     ) -> ChatCompletionResponse:
-        predict = self._effective_num_predict(request.max_tokens)
+        honor = bool(request.honor_max_tokens)
+        predict = self._effective_num_predict(
+            request.max_tokens,
+            honor_requested=honor,
+        )
         data = await self._chat(request, num_predict=predict)
         parsed, response_state = self._parse_chat_payload_details(data)
 
@@ -101,8 +107,11 @@ class OllamaLLM(BaseLLM):
         if not parsed.content.strip():
             thinking = _message_thinking(data)
             done_reason = data.get("done_reason")
-            retry_predict = self._retry_num_predict()
-            if predict < retry_predict:
+            retry_predict = self._retry_num_predict(
+                requested=request.max_tokens,
+                honor_requested=honor,
+            )
+            if request.retry_if_empty and predict < retry_predict:
                 logger.warning(
                     "Ollama returned no visible answer (state=%s, done_reason=%s, "
                     "predict=%s); retrying with num_predict=%s",
@@ -138,7 +147,7 @@ class OllamaLLM(BaseLLM):
                     response_state,
                     self.model_name,
                     done_reason,
-                    max(predict, self._retry_num_predict()),
+                    max(predict, retry_predict),
                 )
                 # Soft-fail for R1 so RAG can make one compact recovery attempt.
                 # A truly empty response remains distinguishable in this log.
@@ -164,22 +173,9 @@ class OllamaLLM(BaseLLM):
         *,
         num_predict: int,
     ) -> dict:
+        payload = self._chat_payload(request, num_predict=num_predict, stream=False)
         try:
-            response = await self.client.post(
-                "/api/chat",
-                json={
-                    "model": self.model_name,
-                    "stream": False,
-                    "messages": [
-                        message.model_dump()
-                        for message in request.messages
-                    ],
-                    "options": {
-                        "temperature": request.temperature,
-                        "num_predict": num_predict,
-                    },
-                },
-            )
+            response = await self.client.post("/api/chat", json=payload)
         except httpx.TimeoutException as exc:
             raise LLMTransientError(f"Ollama timeout: {exc}") from exc
         except httpx.TransportError as exc:
@@ -271,8 +267,15 @@ class OllamaLLM(BaseLLM):
         name = (self.model_name or "").lower()
         return "deepseek" in name and "r1" in name
 
-    def _effective_num_predict(self, requested: int) -> int:
+    def _effective_num_predict(
+        self,
+        requested: int,
+        *,
+        honor_requested: bool = False,
+    ) -> int:
         value = max(int(requested or 0), 256)
+        if honor_requested:
+            return value
         if self._is_14b_r1_model():
             # RAG reserves a large generic output budget for R1. Cap the first
             # 14B attempt so it does not spend minutes generating hidden
@@ -280,15 +283,62 @@ class OllamaLLM(BaseLLM):
             cap = max(int(settings.OLLAMA_R1_14B_NUM_PREDICT), 256)
             return min(value, cap)
         if self._is_r1_model():
-            return max(value, _R1_MIN_PREDICT)
+            # Same rule for 32B: do not raise a short answer budget to 12k.
+            cap = max(int(settings.TOKEN_RESERVED_OUTPUT_TOKENS), 256)
+            return min(value, cap)
         return value
 
-    def _retry_num_predict(self) -> int:
+    def _retry_num_predict(
+        self,
+        *,
+        requested: int | None = None,
+        honor_requested: bool = False,
+    ) -> int:
+        if honor_requested:
+            asked = max(int(requested or 0), 256)
+            return min(asked * 2, _HONORED_RETRY_CAP)
         if self._is_14b_r1_model():
             initial = max(int(settings.OLLAMA_R1_14B_NUM_PREDICT), 256)
             retry = max(int(settings.OLLAMA_R1_14B_RETRY_NUM_PREDICT), initial)
             return retry
-        return _R1_RETRY_PREDICT
+        first = self._effective_num_predict(requested or 0)
+        return min(max(first * 2, first), _R1_RETRY_CEILING)
+
+    def _chat_payload(
+        self,
+        request: ChatCompletionRequest,
+        *,
+        num_predict: int,
+        stream: bool,
+    ) -> dict:
+        payload: dict = {
+            "model": self.model_name,
+            "stream": stream,
+            "keep_alive": settings.OLLAMA_KEEP_ALIVE,
+            "messages": [message.model_dump() for message in request.messages],
+            "options": {
+                "temperature": request.temperature,
+                "num_predict": num_predict,
+                "num_ctx": self._num_ctx(request, num_predict),
+            },
+        }
+        if request.disable_thinking:
+            payload["think"] = False
+        return payload
+
+    def _num_ctx(self, request: ChatCompletionRequest, num_predict: int) -> int:
+        """Size the window to this prompt. A short default cuts the evidence.
+
+        A fixed 32k window makes every local call reserve memory it does not
+        use. The estimate stays under the model's real window.
+        """
+        chars = sum(len(message.content or "") for message in request.messages)
+        estimated = (chars // 3) + int(num_predict) + 1024
+        floor = 4096 if request.disable_thinking else 8192
+        ceiling = max(int(self._caps.context_window or floor), floor)
+        sized = max(floor, estimated)
+        sized = ((sized + 1023) // 1024) * 1024
+        return min(sized, ceiling)
 
     def _is_14b_r1_model(self) -> bool:
         name = (self.model_name or "").lower()
@@ -303,22 +353,17 @@ class OllamaLLM(BaseLLM):
                 yield chunk
             return
 
-        predict = self._effective_num_predict(request.max_tokens)
+        predict = self._effective_num_predict(
+            request.max_tokens,
+            honor_requested=bool(request.honor_max_tokens),
+        )
         filter_ = ReasoningStreamFilter()
         yielded_visible = False
         try:
             async with self.client.stream(
                 "POST",
                 "/api/chat",
-                json={
-                    "model": self.model_name,
-                    "stream": True,
-                    "messages": [m.model_dump() for m in request.messages],
-                    "options": {
-                        "temperature": request.temperature,
-                        "num_predict": predict,
-                    },
-                },
+                json=self._chat_payload(request, num_predict=predict, stream=True),
             ) as response:
                 if response.status_code >= 400:
                     body = await response.aread()

@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 from app.rag.context_resolver import ContextResolver
 from app.rag.models import Message
+from app.rag.legal_entities import document_years, extract_sections
 from app.rag.section_ids import normalize_section_id
 from app.services.query_router import Task
 
@@ -175,9 +176,11 @@ class QueryRewriter(BaseQueryRewriter):
     def _extract_filters(self, query: str) -> dict[str, str]:
         filters: dict[str, str] = {}
 
-        year = re.search(r"\b(19\d{2}|20\d{2})\b", query)
-        if year:
-            filters["year"] = year.group(1)
+        # Only a year the user attached to documents ("cases from 1990").
+        # A year inside a citation is not a publication-year filter.
+        years = document_years(query)
+        if years:
+            filters["year"] = years[0]
 
         lower_query = query.lower()
 
@@ -186,22 +189,13 @@ class QueryRewriter(BaseQueryRewriter):
                 filters["court"] = court
                 break
 
-        section = re.search(
-            r"(section|sec\.?|u/s|dafaa?)\s*([0-9A-Za-z\-]+)",
-            lower_query,
-        )
-        if section:
-            filters["section"] = normalize_section_id(section.group(2))
-        else:
+        sections = extract_sections(query)
+        if not sections:
             arabic_section = re.search(r"دفعہ\s*([0-9A-Za-z\-]+)", query)
             if arabic_section:
-                filters["section"] = normalize_section_id(
-                    arabic_section.group(1)
-                )
-            else:
-                bare = re.search(r"\b(\d{1,4}[\s\-]?[a-z])\b", lower_query)
-                if bare and re.search(r"\bsection\b|\bsec\.?\b|\bu/s\b", lower_query):
-                    filters["section"] = normalize_section_id(bare.group(1))
+                sections = [normalize_section_id(arabic_section.group(1))]
+        if sections:
+            filters["section"] = sections[0]
 
         return filters
 

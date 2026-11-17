@@ -94,8 +94,8 @@ async def chat_stream(
                 except StopAsyncIteration:
                     break
                 except asyncio.TimeoutError:
-                    # Real SSE events (not comments) so Vite/Safari proxies
-                    # treat the connection as alive during long R1 thinking.
+                    # Keepalive only. This does not cancel retrieval or the
+                    # model. The LLM read timeout remains settings.LLM_TIMEOUT.
                     yield _sse(
                         "status",
                         {

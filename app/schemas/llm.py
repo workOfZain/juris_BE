@@ -17,6 +17,17 @@ class ChatCompletionRequest(BaseModel):
 
     json_mode: bool = False
 
+    # Story calls set this so Ollama keeps the requested budget.
+    # Ordinary RAG leaves it false and still receives the R1 output floor.
+    honor_max_tokens: bool = False
+
+    # Structured calls. Ollama sends think:false when this is set.
+    disable_thinking: bool = False
+
+    # Story counsel turns this off. An empty note falls back to the research
+    # list instead of a second full-prompt generation.
+    retry_if_empty: bool = True
+
 
 class ChatCompletionResponse(BaseModel):
     content: str
@@ -94,6 +105,22 @@ class LLMModelsResponse(BaseModel):
     provider: str
     default_model: str
     models: list[LLMModelOption]
+
+
+class UserTokenQuotaResponse(BaseModel):
+    """This user's monthly allowance, held under the live API account ceiling."""
+
+    token_limit: int
+    user_set_limit: int | None = None
+    provider_limit: int
+    tokens_used: int
+    tokens_remaining: int
+    period_start: str
+    warning: bool = False
+
+
+class SetUserTokenLimitRequest(BaseModel):
+    token_limit: int = Field(ge=1)
 
 
 class TokenCountRequest(BaseModel):

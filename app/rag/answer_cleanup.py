@@ -249,6 +249,40 @@ def repair_fragmented_words(text: str) -> str:
     return repaired
 
 
+_PARTIAL_MARKER = re.compile(
+    r"(?i)[\[\(]\s*(?:sources?\b(?:\s+\d*)?)?$"
+)
+
+
+class SourceMarkerStream:
+    """Hold back a split ``[Source N]`` so it never reaches the user."""
+
+    def __init__(self) -> None:
+        self._pending = ""
+
+    def feed(self, text: str) -> str:
+        blob = _strip_source_markers(self._pending + (text or ""))
+        self._pending = ""
+        match = _PARTIAL_MARKER.search(blob)
+        if match and len(blob) - match.start() <= 16:
+            self._pending = blob[match.start() :]
+            blob = blob[: match.start()]
+        return blob
+
+    def finish(self) -> str:
+        rest = _strip_source_markers(self._pending)
+        self._pending = ""
+        if _PARTIAL_MARKER.fullmatch(rest.strip()):
+            return ""
+        return rest
+
+
+def _strip_source_markers(text: str) -> str:
+    text = _SOURCE_COMBINED.sub("", text)
+    text = _SOURCE_PAREN.sub("", text)
+    return _SOURCE_INLINE.sub("", text)
+
+
 def clean_answer_for_display(answer: str) -> str:
     """
     Remove LLM source marker text from the answer body.
@@ -263,9 +297,7 @@ def clean_answer_for_display(answer: str) -> str:
     text = _SOURCES_TRAILING.sub("", text)
     text = _SOURCES_BLOCK.sub("", text)
     text = _SOURCES_TRAILING_BARE.sub("", text)
-    text = _SOURCE_COMBINED.sub("", text)
-    text = _SOURCE_PAREN.sub("", text)
-    text = _SOURCE_INLINE.sub("", text)
+    text = _strip_source_markers(text)
     text = _SOURCES_INLINE_LABEL.sub("", text)
     # Soft repair for local-R1 answers that omit spaces between tokens.
     text = re.sub(r"([a-z])([A-Z])", r"\1 \2", text)

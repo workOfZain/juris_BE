@@ -30,6 +30,8 @@ def score_evidence_chunk(chunk: RetrievedChunk) -> float:
         court=chunk.court,
         filename=chunk.filename,
         display_name=chunk.display_name,
+        text=chunk.text,
+        year=chunk.year,
     )
     authority_score = AUTHORITY_RANK.get(authority, 10) / 100.0
 

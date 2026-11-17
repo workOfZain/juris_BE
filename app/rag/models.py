@@ -272,6 +272,27 @@ class RetrievedChunk(BaseModel):
 
     summary: str | None = None
 
+    citation_text: str | None = None
+
+    case_notes: str | None = None
+
+    cited_cases: list[str] = Field(default_factory=list)
+
+    cited_laws: list[str] = Field(default_factory=list)
+
+    cross_references: list[str] = Field(default_factory=list)
+
+    legal_concepts: list[str] = Field(default_factory=list)
+
+    # Why this chunk was added (direct hit, or a case the hit cites).
+    relation_reason: str | None = None
+
+    # MENTIONS, DISCUSSES, APPLIES, INTERPRETS, FOLLOWS, DISTINGUISHES, OVERRULES.
+    relation_kind: str | None = None
+
+    # YEAR_EXACT, YEAR_MISMATCH, or YEAR_UNKNOWN when the question names a year.
+    year_alignment: str | None = None
+
     # -----------------------------
     # Source tracking
     # -----------------------------

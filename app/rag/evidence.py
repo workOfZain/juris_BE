@@ -205,12 +205,40 @@ def select_evidence(
     )
 
     for source_type, tier_limit in tier_limits:
-        tier_selected = dedupe_chunks(by_type[source_type][: tier_limit * 2])
+        tier_selected = dedupe_chunks(by_type[source_type][: tier_limit * 3])
+        tier_selected = _prefer_document_variety(tier_selected, limit=tier_limit)
         selected.extend(tier_selected[:tier_limit])
 
     selected = _dedupe_preserve_order(selected)
     selected = dedupe_near_duplicate_chunks(selected)
     return selected[:limit]
+
+
+def _prefer_document_variety(
+    chunks: list[RetrievedChunk],
+    *,
+    limit: int,
+    max_per_document: int = 2,
+) -> list[RetrievedChunk]:
+    """Keep the best chunks, but do not fill the bundle with one document.
+
+    A single-document question (upload summary, one judgment) is left as-is.
+    """
+    documents = {chunk.document_id for chunk in chunks if chunk.document_id}
+    if len(documents) <= 1 or limit <= max_per_document:
+        return chunks
+
+    kept: list[RetrievedChunk] = []
+    overflow: list[RetrievedChunk] = []
+    counts: dict[str, int] = {}
+    for chunk in chunks:
+        key = chunk.document_id or chunk.chunk_id or chunk.id
+        if counts.get(key, 0) < max_per_document:
+            kept.append(chunk)
+            counts[key] = counts.get(key, 0) + 1
+        else:
+            overflow.append(chunk)
+    return [*kept, *overflow]
 
 
 def _dedupe_preserve_order(chunks: list[RetrievedChunk]) -> list[RetrievedChunk]:

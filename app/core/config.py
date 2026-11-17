@@ -115,6 +115,27 @@ class Settings(BaseSettings):
     QDRANT_TIMEOUT: int = 30
 
 
+    # ==================================================
+    # Neo4j
+    #
+    # Optional relationship layer. Qdrant and Postgres keep working
+    # when this is disabled or unreachable.
+    # ==================================================
+
+    NEO4J_ENABLED: bool = False
+
+    NEO4J_URI: str | None = None
+
+    NEO4J_USER: str | None = None
+
+    NEO4J_PASSWORD: str | None = None
+
+    NEO4J_DATABASE: str = "neo4j"
+
+    # legal-gpt writes the canonical graph. "legacy" is the previous store.
+    NEO4J_READ_SCHEMA: str = "legacy"
+
+
     # --------------------------------------------------
     # Public Legal Corpus
     #
@@ -274,6 +295,10 @@ class Settings(BaseSettings):
     # 1800/3600 when LLM_PROVIDER is online, it is remapped to 120.
     LLM_TIMEOUT: int = 3600
 
+    # Keep the local model loaded between questions. The first call still
+    # loads it. Later calls skip that load. Reasoning is unchanged.
+    OLLAMA_KEEP_ALIVE: str = "30m"
+
     LLM_CONNECT_TIMEOUT: int = 60
 
     # Canonical key for ANY hosted chat LLM. Prefer this over vendor aliases.
@@ -380,7 +405,9 @@ class Settings(BaseSettings):
 
     ENABLE_RERANKER: bool = True
 
-    ENABLE_TWO_STAGE_REASONING: bool = True
+    # Off: a reasoning model already thinks inside one call. A second
+    # full generation repeats the same evidence and doubles the wait.
+    ENABLE_TWO_STAGE_REASONING: bool = False
 
     # Block programming, illegal how-to, and off-topic chat before the LLM.
     LLM_FIREWALL_ENABLED: bool = True
@@ -413,7 +440,14 @@ class Settings(BaseSettings):
 
     TOKEN_DEFAULT_CONTEXT_WINDOW: int = 32768
 
-    TOKEN_RESERVED_OUTPUT_TOKENS: int = 12288
+    TOKEN_RESERVED_OUTPUT_TOKENS: int = 4096
+
+    # Live API account ceiling for a calendar month. A user cannot set
+    # their own limit above this. Set it to the plan you actually pay for.
+    PROVIDER_MONTHLY_TOKEN_LIMIT: int = 1_000_000
+
+    # Starting allowance for each user, always at or below the provider ceiling.
+    USER_DEFAULT_TOKEN_LIMIT: int = 200_000
 
     TOKEN_SAFETY_MARGIN: int = 512
 
@@ -659,6 +693,17 @@ class Settings(BaseSettings):
     @property
     def is_production(self) -> bool:
         return (self.ENVIRONMENT or "").strip().lower() == "production"
+
+    @property
+    def neo4j_configured(self) -> bool:
+        """True only when the graph layer is switched on and has credentials."""
+        if not self.NEO4J_ENABLED:
+            return False
+        return bool(
+            (self.NEO4J_URI or "").strip()
+            and (self.NEO4J_USER or "").strip()
+            and (self.NEO4J_PASSWORD or "").strip()
+        )
 
 
 

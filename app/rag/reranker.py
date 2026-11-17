@@ -1,9 +1,21 @@
 from __future__ import annotations
 
+import re
 from abc import ABC, abstractmethod
 
+from app.rag.graph_relations import extract_citations
+from app.rag.legal_entities import (
+    citation_in_text,
+    classify_authority,
+    preferred_authorities,
+)
 from app.rag.models import RetrievedChunk, SourceType
-from app.rag.section_ids import normalize_hyphens, tokenize_for_rerank
+from app.rag.section_ids import (
+    identifier_parts,
+    normalize_hyphens,
+    text_has_section,
+    tokenize_for_rerank,
+)
 
 
 class BaseReranker(ABC):
@@ -66,6 +78,8 @@ class HybridReranker(BaseReranker):
             return []
 
         query_terms = tokenize_for_rerank(query)
+        named_citations = [item.upper() for item in extract_citations(query)]
+        authority_preference = preferred_authorities(query)
         tier_boosts = (
             self.DOCUMENT_TASK_TIER_BOOST
             if document_task
@@ -79,6 +93,8 @@ class HybridReranker(BaseReranker):
                 query_terms=query_terms,
                 filters=filters or {},
                 tier_boosts=tier_boosts,
+                named_citations=named_citations,
+                authority_preference=authority_preference,
             )
             scored.append(
                 chunk.model_copy(update={"relevance_score": relevance})
@@ -97,6 +113,8 @@ def _score_chunk(
     query_terms: set[str],
     filters: dict[str, str],
     tier_boosts: dict[str, float],
+    named_citations: list[str] | None = None,
+    authority_preference: set[str] | None = None,
 ) -> float:
     base = float(chunk.score or 0.0)
     text = normalize_hyphens(chunk.text or "").lower()
@@ -120,17 +138,16 @@ def _score_chunk(
     section_boost = 0.0
     section_filter = filters.get("section")
     if section_filter:
-        section_filter = normalize_hyphens(section_filter).lower()
-        compact = section_filter.replace("-", "")
-        chunk_sections = [
-            normalize_hyphens(s).lower() for s in (chunk.sections or [])
-        ]
-        if (
-            section_filter in chunk_sections
-            or compact in {normalize_hyphens(s).lower().replace("-", "") for s in (chunk.sections or [])}
-            or section_filter in meta_blob
-            or compact in meta_blob.replace("-", "")
-        ):
+        section_fields = " ".join(
+            [
+                chunk.text or "",
+                chunk.title or "",
+                chunk.summary or "",
+                " ".join(chunk.sections or []),
+                " ".join(chunk.keywords or []),
+            ]
+        )
+        if text_has_section(section_fields, section_filter):
             section_boost = 0.15
 
     court_boost = 0.0
@@ -159,6 +176,89 @@ def _score_chunk(
     source_type = chunk.source_type or SourceType.LEGAL.value
     tier_boost = tier_boosts.get(source_type, 0.0)
 
+    authority_boost = 0.0
+    if authority_preference:
+        authority = classify_authority(
+            chunk.document_type,
+            text=chunk.text,
+            law_name=chunk.law_name,
+            filename=chunk.filename,
+            year=chunk.year,
+        )
+        if authority in authority_preference:
+            authority_boost = 0.16
+
+    citation_boost = 0.0
+    if named_citations:
+        citation_blob = " ".join(
+            [
+                chunk.text or "",
+                chunk.citation_text or "",
+                " ".join(chunk.cited_cases or []),
+                " ".join(chunk.cross_references or []),
+            ]
+        )
+        if any(citation_in_text(citation_blob, citation) for citation in named_citations):
+            citation_boost = 0.35
+
+    # A high vector score on a lookalike passage should not beat a chunk
+    # whose title or text actually uses the user's words (bail, murder, 302).
+    focus_terms = {
+        term
+        for term in query_terms
+        if term not in _GENERIC_QUERY_TERMS
+        and (
+            len(term) >= 4
+            or term.isdigit()
+            or term in _LEGAL_ACRONYMS
+            or identifier_parts(term)
+        )
+    }
+    if focus_terms:
+        focus_blob = normalize_hyphens(
+            " ".join(
+                [
+                    chunk.title or "",
+                    chunk.heading or "",
+                    chunk.summary or "",
+                    chunk.text or "",
+                    " ".join(chunk.cited_cases or []),
+                ]
+            )
+        ).lower()
+        section_terms = {
+            term for term in focus_terms if identifier_parts(term)
+        }
+        topic_terms = focus_terms - section_terms
+        topic_hits = sum(1 for term in topic_terms if term in focus_blob)
+        section_fields = " ".join(
+            [
+                chunk.title or "",
+                chunk.heading or "",
+                chunk.summary or "",
+                chunk.text or "",
+            ]
+        )
+        has_section = any(
+            text_has_section(section_fields, term) for term in section_terms
+        )
+        if section_terms and has_section:
+            base += 0.22
+            # A comparison table that repeats "Section 302" is a worse
+            # explanation than a sentence that actually describes it.
+            section_mentions = len(
+                re.findall(r"\bsection\b", (chunk.text or "").lower())
+            )
+            if section_mentions >= 8:
+                base *= 0.72
+        elif section_terms and not has_section:
+            # The user named a section. A passage that never states it is a
+            # lookalike, even if it shares a common word such as "bail".
+            base *= 0.55
+        if topic_terms:
+            coverage = topic_hits / len(topic_terms)
+            base *= 0.4 + 0.6 * min(1.0, coverage / 0.5)
+
     return round(
         base
         + keyword_boost
@@ -167,9 +267,50 @@ def _score_chunk(
         + year_boost
         + exact_phrase_boost
         + named_entity_boost
-        + tier_boost,
+        + tier_boost
+        + citation_boost
+        + authority_boost,
         6,
     )
+
+
+_GENERIC_QUERY_TERMS = frozenset(
+    {
+        "about",
+        "case",
+        "cases",
+        "court",
+        "courts",
+        "from",
+        "have",
+        "into",
+        "law",
+        "laws",
+        "legal",
+        "pakistan",
+        "pakistani",
+        "section",
+        "does",
+        "explain",
+        "grant",
+        "mentioned",
+        "please",
+        "simple",
+        "that",
+        "this",
+        "under",
+        "what",
+        "when",
+        "where",
+        "which",
+        "with",
+        "words",
+        "your",
+    }
+)
+
+# Short statute names that must still count as the user's topic.
+_LEGAL_ACRONYMS = frozenset({"ppc", "crpc", "cpc", "qso", "fir", "pld"})
 
 
 _NAMED_ENTITY_STOPWORDS = frozenset(

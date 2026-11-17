@@ -4,7 +4,7 @@ from uuid import UUID
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
-from app.schemas.llm import TokenUsageResponse
+from app.schemas.llm import TokenUsageResponse, UserTokenQuotaResponse
 from app.schemas.contracts import (
     ClauseExtractionResponse,
     PlaybookReviewResponse,
@@ -252,6 +252,8 @@ class ChatResponse(BaseModel):
 
     token_usage: TokenUsageResponse | None = None
 
+    user_token_quota: UserTokenQuotaResponse | None = None
+
     clause_cards: ClauseExtractionResponse | None = Field(
         default=None,
         serialization_alias="clauseCards",
@@ -274,4 +276,10 @@ class ChatResponse(BaseModel):
         default=None,
         serialization_alias="redline",
         validation_alias=AliasChoices("redline"),
+    )
+
+    story_graph: dict | None = Field(
+        default=None,
+        serialization_alias="storyGraph",
+        validation_alias=AliasChoices("story_graph", "storyGraph"),
     )

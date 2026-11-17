@@ -17,7 +17,7 @@ from app.rag.models import (
 )
 from app.rag.repository import BaseRetriever
 from app.rag.retrieval_pipeline import finalize_retrieval
-from app.rag.section_ids import section_keyword_variants
+from app.rag.section_ids import section_keyword_variants, text_has_section
 
 from app.vector.qdrant import qdrant_service
 from app.vector.filters import QdrantFilterBuilder
@@ -27,6 +27,30 @@ logger = logging.getLogger(__name__)
 
 _DOCUMENT_TASKS = {"summarization", "document_qa"}
 _MIXED_TASKS = {"mixed_qa"}
+
+
+def _named_enactment_present(chunks: list[RetrievedChunk], query: str | None) -> bool:
+    from app.rag.legal_entities import named_enactment, same_enactment
+
+    asked = named_enactment(query or "")
+    if not asked:
+        return False
+    return any(same_enactment(asked, chunk.law_name) for chunk in chunks)
+
+
+def _prefer_named_enactment(
+    chunks: list[RetrievedChunk],
+    query: str | None,
+) -> list[RetrievedChunk]:
+    """Put the enactment named in the question ahead of other codes and tables."""
+    from app.rag.legal_entities import named_enactment, same_enactment
+
+    asked = named_enactment(query or "")
+    if not asked:
+        return chunks
+    matched = [chunk for chunk in chunks if same_enactment(asked, chunk.law_name)]
+    rest = [chunk for chunk in chunks if chunk not in matched]
+    return matched + rest
 
 
 def _task_value(task: str | None) -> str | None:
@@ -50,6 +74,61 @@ class QdrantRetriever(BaseRetriever):
     def __init__(self) -> None:
         self.client = qdrant_service.client
         self.embedding = EmbeddingService()
+
+    async def fetch_points(self, point_ids: list[str]) -> list[RetrievedChunk]:
+        """Load stored legal records by the ids the graph already holds."""
+        ids: list[str] = []
+        for raw in point_ids:
+            point_id = str(raw or "").strip()
+            if point_id and point_id not in ids:
+                ids.append(point_id)
+        if not ids:
+            return []
+        try:
+            points = await self.client.retrieve(
+                collection_name=qdrant_service.legal_collection,
+                ids=ids[:6],
+                with_payload=True,
+                with_vectors=False,
+            )
+        except Exception:
+            logger.exception("Graph record fetch failed")
+            return []
+        chunks = self._convert_points(points, source_type=SourceType.LEGAL.value)
+        for chunk in chunks:
+            chunk.score = max(float(chunk.score or 0.0), 0.95)
+        return chunks
+
+    async def chunks_for_filename(self, filename: str) -> list[RetrievedChunk]:
+        """Child chunks of one stored file, in chunk order.
+
+        Used to read the next part of a provision the chunker split. Parents
+        are not returned. The collection is not rebuilt.
+        """
+        name = (filename or "").strip()
+        if not name:
+            return []
+        try:
+            points, _ = await self.client.scroll(
+                collection_name=qdrant_service.legal_collection,
+                scroll_filter=Filter(
+                    must=[
+                        FieldCondition(
+                            key="filename",
+                            match=MatchValue(value=name),
+                        )
+                    ]
+                ),
+                limit=64,
+                with_payload=True,
+                with_vectors=False,
+            )
+        except Exception:
+            logger.exception("Same-file chunk scroll failed filename=%s", name)
+            return []
+        chunks = self._convert_points(points, source_type=SourceType.LEGAL.value)
+        chunks.sort(key=lambda chunk: chunk.chunk_index if chunk.chunk_index is not None else 10**9)
+        return chunks
 
     async def search(
         self,
@@ -170,6 +249,7 @@ class QdrantRetriever(BaseRetriever):
                     limit=legal_limit,
                     filters=filters,
                     metadata=metadata,
+                    query=query,
                 )
             )
             if not corpus_only:
@@ -241,18 +321,40 @@ class QdrantRetriever(BaseRetriever):
         limit: int,
         filters: dict[str, str] | None,
         metadata: RetrievalMetadata,
+        query: str | None = None,
     ) -> list[RetrievedChunk]:
         if limit <= 0:
             return []
 
         try:
             legal_filter = QdrantFilterBuilder.legal_metadata(filters)
+            # Pull a wider candidate pool so reranking can drop lookalike
+            # passages. The evidence selector still keeps `limit` chunks.
+            candidate_limit = max(limit, min(limit * 3, 24))
             points = await self.client.query_points(
                 collection_name=qdrant_service.legal_collection,
                 query=vector,
                 query_filter=legal_filter,
-                limit=limit,
+                limit=candidate_limit,
             )
+            if (
+                not points.points
+                and filters
+                and filters.get("year")
+            ):
+                # A document-year filter that matches nothing must not wipe
+                # the search. Keep the year as a ranking hint only.
+                logger.info(
+                    "No Qdrant hits for document year %s; searching without that filter",
+                    filters.get("year"),
+                )
+                relaxed = {key: value for key, value in filters.items() if key != "year"}
+                points = await self.client.query_points(
+                    collection_name=qdrant_service.legal_collection,
+                    query=vector,
+                    query_filter=QdrantFilterBuilder.legal_metadata(relaxed),
+                    limit=candidate_limit,
+                )
             metadata.collections_queried.append(
                 qdrant_service.legal_collection
             )
@@ -264,6 +366,7 @@ class QdrantRetriever(BaseRetriever):
                 filters=filters,
                 limit=limit,
                 metadata=metadata,
+                query=query,
             )
             return _merge_chunks(vector_chunks, keyword_chunks)
         except Exception:
@@ -277,6 +380,7 @@ class QdrantRetriever(BaseRetriever):
         filters: dict[str, str] | None,
         limit: int,
         metadata: RetrievalMetadata,
+        query: str | None = None,
     ) -> list[RetrievedChunk]:
         """
         General lexical rescue: if the user named a section/article, also pull
@@ -294,10 +398,11 @@ class QdrantRetriever(BaseRetriever):
 
         collected: list[RetrievedChunk] = []
         seen_ids: set[str] = set()
+        # A short number such as 9 is also a keyword on tables and other codes.
+        # Read past the first page so the named enactment is not crowded out.
+        scroll_limit = max(limit, 40)
         try:
             for value in variants:
-                if len(collected) >= limit:
-                    break
                 points, _ = await self.client.scroll(
                     collection_name=qdrant_service.legal_collection,
                     scroll_filter=Filter(
@@ -308,7 +413,7 @@ class QdrantRetriever(BaseRetriever):
                             )
                         ]
                     ),
-                    limit=min(limit, 8),
+                    limit=scroll_limit,
                     with_payload=True,
                     with_vectors=False,
                 )
@@ -323,9 +428,12 @@ class QdrantRetriever(BaseRetriever):
                     seen_ids.add(cid)
                     # Slight boost so keyword-tagged hits survive merge/rerank
                     chunk.score = max(float(chunk.score or 0.0), 0.72)
+                    if not text_has_section(chunk.text, section):
+                        continue
                     collected.append(chunk)
-                    if len(collected) >= limit:
-                        break
+                if _named_enactment_present(collected, query) and len(collected) >= limit:
+                    break
+            collected = _prefer_named_enactment(collected, query)[:limit]
             if collected and qdrant_service.legal_collection not in metadata.collections_queried:
                 metadata.collections_queried.append(
                     qdrant_service.legal_collection
@@ -455,13 +563,6 @@ class QdrantRetriever(BaseRetriever):
             if payload.get("is_retrieval_valid") is False:
                 continue
 
-            chunk_id = str(
-                payload.get("chunk_id", point.id)
-            )
-            chunk_index = payload.get("chunk_index")
-            if chunk_index is not None:
-                chunk_index = int(chunk_index)
-
             scope = payload.get("scope")
             inferred_source_type = source_type
             if scope == "conversation":
@@ -469,70 +570,114 @@ class QdrantRetriever(BaseRetriever):
             elif scope == "matter":
                 inferred_source_type = SourceType.MATTER.value
 
-            source_block = payload.get("source") or {}
-            pub_year = payload.get("publication_year") or source_block.get("publication_year")
-            if pub_year is None:
-                pub_year = payload.get("year")
-
             chunks.append(
-                RetrievedChunk(
-                    id=chunk_id,
+                chunk_from_legal_payload(
+                    payload,
+                    point_id=point.id,
                     score=float(getattr(point, "score", None) or 0.0),
-                    text=payload.get(
-                        "text",
-                        payload.get("chunk_text", ""),
-                    ),
-                    filename=payload.get("filename") or source_block.get("filename"),
-                    title=payload.get("title"),
-                    heading=payload.get("heading"),
-                    document_id=normalize_document_id(
-                        str(payload["document_id"])
-                        if payload.get("document_id") is not None
-                        else None
-                    ),
-                    law_name=payload.get("law_name"),
-                    document_type=payload.get("document_type"),
-                    category=payload.get("category"),
-                    sub_category=payload.get("sub_category"),
-                    practice_area=payload.get("practice_area"),
-                    court=payload.get("court"),
-                    year=pub_year,
-                    publication_year=pub_year,
-                    jurisdiction=(
-                        payload.get("jurisdiction")
-                        or payload.get("province")
-                    ),
-                    sections=payload.get("sections", []) or [],
-                    keywords=payload.get("keywords", []) or [],
-                    summary=payload.get("summary"),
-                    source=source_type,
                     source_type=inferred_source_type,
-                    scope=scope,
-                    chunk_id=chunk_id,
-                    chunk_index=chunk_index,
-                    parent_chunk_id=payload.get("parent_chunk_id"),
-                    validation_status=payload.get("validation_status"),
-                    chunk_role=payload.get("chunk_role"),
-                    embedded=payload.get("embedded"),
-                    page_number=payload.get("page_number"),
-                    start_offset=payload.get("start_offset"),
-                    end_offset=payload.get("end_offset"),
-                    paragraph_index=payload.get("paragraph_index"),
-                    section=payload.get("section"),
-                    matter_id=(
-                        str(payload["matter_id"])
-                        if payload.get("matter_id") is not None
-                        else None
-                    ),
-                    conversation_id=(
-                        str(payload["conversation_id"])
-                        if payload.get("conversation_id") is not None
-                        else None
-                    ),
                 )
             )
 
         return chunks
+
+
+def _as_str_list(value: object) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    items: list[str] = []
+    for item in value:
+        text = str(item).strip()
+        if text and text not in items:
+            items.append(text)
+    return items
+
+
+def chunk_from_legal_payload(
+    payload: dict,
+    *,
+    point_id: object,
+    score: float,
+    source_type: str,
+) -> RetrievedChunk:
+    """Map a legal_documents payload, including citation links, to a chunk."""
+    source_block = payload.get("source") if isinstance(payload.get("source"), dict) else {}
+    legal_block = payload.get("legal") if isinstance(payload.get("legal"), dict) else {}
+    pub_year = payload.get("publication_year") or source_block.get("publication_year")
+    if pub_year is None:
+        pub_year = payload.get("year")
+
+    chunk_index = payload.get("chunk_index")
+    if chunk_index is not None:
+        chunk_index = int(chunk_index)
+
+    chunk_id = str(payload.get("chunk_id", point_id))
+    citation = payload.get("citation_text") or source_block.get("citation_text") or None
+    if isinstance(citation, str):
+        citation = citation.strip() or None
+
+    return RetrievedChunk(
+        id=chunk_id,
+        score=score,
+        text=payload.get("text", payload.get("chunk_text", "")) or "",
+        filename=payload.get("filename") or source_block.get("filename"),
+        title=payload.get("title") or legal_block.get("case_name") or None,
+        heading=payload.get("heading"),
+        document_id=normalize_document_id(
+            str(payload["document_id"])
+            if payload.get("document_id") is not None
+            else None
+        ),
+        law_name=payload.get("law_name"),
+        document_type=payload.get("document_type"),
+        category=payload.get("category"),
+        sub_category=payload.get("sub_category"),
+        practice_area=payload.get("practice_area"),
+        court=payload.get("court") or legal_block.get("court") or None,
+        year=pub_year,
+        publication_year=pub_year,
+        jurisdiction=payload.get("jurisdiction") or payload.get("province"),
+        sections=payload.get("sections", []) or [],
+        keywords=payload.get("keywords", []) or [],
+        summary=payload.get("summary") or None,
+        citation_text=citation,
+        case_notes=(
+            str(payload.get("case_notes") or source_block.get("case_notes") or "").strip()
+            or None
+        ),
+        cited_cases=_as_str_list(payload.get("cited_cases")),
+        cited_laws=_as_str_list(payload.get("cited_laws")),
+        cross_references=_as_str_list(payload.get("cross_references")),
+        legal_concepts=_as_str_list(payload.get("legal_concepts")),
+        source=source_type,
+        source_type=source_type,
+        scope=payload.get("scope"),
+        chunk_id=chunk_id,
+        chunk_index=chunk_index,
+        parent_chunk_id=payload.get("parent_chunk_id"),
+        validation_status=payload.get("validation_status"),
+        chunk_role=payload.get("chunk_role"),
+        embedded=payload.get("embedded"),
+        page_number=payload.get("page_number") or payload.get("source_page"),
+        url=(
+            str(payload.get("case_url") or source_block.get("case_url") or "").strip()
+            or None
+        ),
+        start_offset=payload.get("start_offset"),
+        end_offset=payload.get("end_offset"),
+        paragraph_index=payload.get("paragraph_index"),
+        section=payload.get("section"),
+        matter_id=(
+            str(payload["matter_id"])
+            if payload.get("matter_id") is not None
+            else None
+        ),
+        conversation_id=(
+            str(payload["conversation_id"])
+            if payload.get("conversation_id") is not None
+            else None
+        ),
+    )
 
 
 def _merge_chunks(

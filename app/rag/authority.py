@@ -12,6 +12,7 @@ class AuthorityType(str, Enum):
     SUPREME_COURT = "supreme_court"
     HIGH_COURT = "high_court"
     TRIBUNAL = "tribunal"
+    ORDINANCE = "ordinance"
     OFFICIAL_LEGAL = "official_legal"
     LEGAL_CORPUS = "legal_corpus"
     UPLOADED_DOCUMENT = "uploaded_document"
@@ -28,6 +29,7 @@ AUTHORITY_RANK: dict[AuthorityType, int] = {
     AuthorityType.CONSTITUTION: 100,
     AuthorityType.STATUTE: 95,
     AuthorityType.RULES: 90,
+    AuthorityType.ORDINANCE: 86,
     AuthorityType.SUPREME_COURT: 88,
     AuthorityType.HIGH_COURT: 80,
     AuthorityType.TRIBUNAL: 70,
@@ -51,6 +53,8 @@ def classify_authority(
     court: str | None = None,
     filename: str | None = None,
     display_name: str | None = None,
+    text: str | None = None,
+    year: int | str | None = None,
 ) -> AuthorityType:
     """Classify a retrieved chunk into an authority type."""
     source = (source_type or "").lower().strip()
@@ -69,27 +73,6 @@ def classify_authority(
             return AuthorityType.ARTICLE_COMMENTARY
         return AuthorityType.MATTER_DOCUMENT
 
-    if "constitution" in law or "constitution" in doc_type:
-        return AuthorityType.CONSTITUTION
-
-    if any(
-        token in doc_type or token in law
-        for token in ("statute", "act", "ordinance", "code", "ppc", "crpc", "cpc")
-    ):
-        return AuthorityType.STATUTE
-
-    if any(token in doc_type or token in law for token in ("rule", "regulation", "sro")):
-        return AuthorityType.RULES
-
-    if "supreme court" in court_name or court_name in {"sc", "supreme"}:
-        return AuthorityType.SUPREME_COURT
-
-    if "high court" in court_name or "high court" in law:
-        return AuthorityType.HIGH_COURT
-
-    if any(token in court_name or token in doc_type for token in ("tribunal", "commission")):
-        return AuthorityType.TRIBUNAL
-
     if source == "web":
         if (document_type or "").lower() == "official_web":
             return AuthorityType.WEB_OFFICIAL
@@ -104,6 +87,54 @@ def classify_authority(
         ):
             return AuthorityType.WEB_OFFICIAL
         return AuthorityType.WEB_SEARCH
+
+    from app.rag.legal_entities import classify_authority as material_kind
+
+    kind = material_kind(
+        document_type,
+        text=text,
+        law_name=law_name,
+        filename=filename or display_name,
+        year=year,
+    )
+    if "constitution" in law or "constitution" in doc_type:
+        if kind in {"COMMENTARY", "ARTICLE", "BOOK", "SECONDARY_SOURCE", "OFFICIAL_DOCUMENT"}:
+            return AuthorityType.ARTICLE_COMMENTARY
+        return AuthorityType.CONSTITUTION
+    if kind == "STATUTE":
+        return AuthorityType.STATUTE
+    if kind == "ORDINANCE":
+        return AuthorityType.ORDINANCE
+    if kind == "RULE":
+        return AuthorityType.RULES
+    if kind == "JUDGMENT":
+        from app.rag.legal_entities import has_decision_signals
+
+        if not has_decision_signals(text, court=court, filename=filename or display_name):
+            return AuthorityType.OFFICIAL_LEGAL
+        if "supreme court" in court_name or court_name in {"sc", "supreme"}:
+            return AuthorityType.SUPREME_COURT
+        if "high court" in court_name or "high court" in law:
+            return AuthorityType.HIGH_COURT
+        if any(token in court_name or token in doc_type for token in ("tribunal", "commission")):
+            return AuthorityType.TRIBUNAL
+        return AuthorityType.OFFICIAL_LEGAL
+    if kind in {"COMMENTARY", "ARTICLE", "BOOK", "SECONDARY_SOURCE"}:
+        return AuthorityType.ARTICLE_COMMENTARY
+    if kind == "OFFICIAL_DOCUMENT":
+        return AuthorityType.OFFICIAL_LEGAL
+    if kind == "UNKNOWN" and not text:
+        if any(token in doc_type or token in law for token in ("statute", "act", "code", "ppc", "crpc", "cpc")):
+            return AuthorityType.STATUTE
+        if any(token in doc_type or token in law for token in ("rule", "regulation", "sro")):
+            return AuthorityType.RULES
+
+    if "supreme court" in court_name or court_name in {"sc", "supreme"}:
+        return AuthorityType.SUPREME_COURT
+    if "high court" in court_name or "high court" in law:
+        return AuthorityType.HIGH_COURT
+    if any(token in court_name or token in doc_type for token in ("tribunal", "commission")):
+        return AuthorityType.TRIBUNAL
 
     if source == "legal":
         if any(token in doc_type for token in ("judgment", "case", "precedent")):
@@ -122,6 +153,7 @@ def attribution_phrase(authority: AuthorityType) -> str:
         AuthorityType.CONSTITUTION: "The Constitution provides...",
         AuthorityType.STATUTE: "The statute provides...",
         AuthorityType.RULES: "The rules provide...",
+        AuthorityType.ORDINANCE: "The ordinance provides...",
         AuthorityType.SUPREME_COURT: "The Supreme Court held...",
         AuthorityType.HIGH_COURT: "The High Court held...",
         AuthorityType.TRIBUNAL: "The tribunal decided...",

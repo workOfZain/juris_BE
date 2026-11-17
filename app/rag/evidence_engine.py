@@ -134,6 +134,8 @@ class EvidenceEngine:
                 court=chunk.court,
                 filename=chunk.filename,
                 display_name=chunk.display_name,
+                text=chunk.text,
+                year=chunk.year,
             )
             relevance = float(chunk.relevance_score or chunk.score or 0.0)
             support = self._support_strength(

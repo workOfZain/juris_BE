@@ -1,33 +1,132 @@
+---
 # Project Progress Log
 
 ## Last Updated
-Tuesday, Sep 22, 2026 — ~3:45 AM (UTC+5)
+Tuesday, Nov 17, 2026 — 19:10 (PKT)
+
+## Local model, no paid API (17 Nov)
+- Chat stays on local `deepseek-r1:32b`. Story extraction and counsel are unchanged. Legal answers still reason. Two-stage remains off because the model already thinks inside the one call.
+- Ollama now gets `keep_alive=30m`, so the model stays loaded after the first question. `num_ctx` is sized to the prompt: at least 8,192 for a reasoning answer, 4,096 for a thinking-off story call, and never above the model window. A short default was cutting evidence. A fixed 32k window was reserving memory the prompt did not use.
+- An Order question such as Order XXXIX no longer adopts section 1 from a nearby passage for the graph walk.
+- The system prompt tells the model to keep a statute's punishment, proviso, and explanation in the passage's own words.
+- Tests: `test_llm_adapters`, `test_relational_retrieval`, `test_story_llm_budget`, `test_legal_fail_closed` — 76 passed.
+
+## Demo prep (17 Nov, no code change)
+- Do not demo local `deepseek-r1:32b` live. Last full answers were 5 minutes, and two passed 10 minutes. Use a hosted model or a saved retrieval.
+- Run `alembic upgrade head` before chat, or the new user token columns 500 on the first message.
+- Safe demo questions: imaginary section 9999, a holding with no judgment text, and one CFR/FBR point that is actually in the loaded snapshot.
+- Unsafe demo questions until re-checked live: PPC s.302 (model rewrote clause (b)), CPC s.9 (footnote treated as an amendment), Order XXXIX (graph walked section 1), “which case applied this section” (no verified MENTIONS).
+- `tests/test_llm_adapters.py::test_prompt_builder_online_does_not_duplicate_system_prompt` fails. The prompt no longer contains “Be token-efficient”. The test is stale. User-facing chat is unaffected.
+- Qdrant logs “Api key is used with an insecure connection” because the key is sent to `http://127.0.0.1`. Expected on this machine. Do not show `.env` on screen.
+
+## Speed and per-user tokens (16 Nov)
+- 32B chat no longer raises `num_predict` to 12,288 or retries at 16,384. The first call uses the requested budget, capped by `TOKEN_RESERVED_OUTPUT_TOKENS` (4096). A blank answer retries once, at most 8,192 tokens. Evidence in the prompt is unchanged.
+- `ENABLE_TWO_STAGE_REASONING` defaults to false. One generation, not two.
+- Each user has a monthly token allowance. Default 200,000. The live API ceiling is `PROVIDER_MONTHLY_TOKEN_LIMIT` (1,000,000). `PUT /api/v1/llm/quota` rejects a limit above that ceiling. Chat counts the request and returns 429 before the model call when the user would cross their limit. Provider-reported `total_tokens` are added after a normal answer.
+- Run `alembic upgrade head` before this quota is used. Columns: `users.token_limit`, `users.tokens_used`, `users.token_period_start`.
+- `tests/test_legal_fail_closed.py` passed with the quota and budget tests. That checks the fail-closed guards. It does not certify current Pakistani law.
+
+## Performance review (16 Nov, no code change)
+- Answer time is dominated by local `deepseek-r1:32b`. Retrieval is about 0.2–1.2s. Measured generation was 299s (PPC s.302) and 318s (CPC s.9); PPC s.34 and CrPC s.497 passed 600s.
+- Local profile forces at least 12,288 completion tokens, retries at 16,384, duplicates the system prompt into the user message, and turns on two-stage reasoning for research/complex questions. An empty stream or blank answer starts another full generation.
+- The same question is embedded again for memory, and again once per missing section. Story chat adds an extraction call, one search per act, and a counsel call. Memory write runs before the HTTP response returns.
+- Ollama payload sets `temperature` and `num_predict` only. It does not set `num_ctx`.
+- Neo4j has no index on `section`, `statute`, `citation`, or `qdrant_point_id`. Citation walks were about 500–600ms, and verified `MENTIONS` edges are gone, so many walks add no authority.
 
 ## Current State
-- Chat LLM: **Gemini** `gemini-flash-latest`
-- Backend: `http://127.0.0.1:8001` (uvicorn --reload)
-- Frontend: `http://127.0.0.1:5173` (Vite); proxy → `:8001`
-- Qdrant: local Docker on `:6333` (`legal_documents`)
-- Resources full text: `GET /api/v1/library/documents/{document_id}` merges **all** Qdrant chunks with overlap collapse
+- `/ready` on 21 Oct: Postgres, Qdrant, embeddings, and Neo4j were up. Chat model remains Ollama `deepseek-r1:32b`. API is uvicorn on port 8001. Port 8000 is legal-gpt
+- `/api/v1/chat` uses `RAGService.execute`. Qdrant search runs first. `RAGService._with_graph_records` then calls `legal_graph.related`, fetches those Qdrant points, and merges chunks whose text supports the path. `PromptBuilder._format_source_block` writes `relation_reason` into the prompt as "Why this source is included"
+- A named enactment now limits the graph walk to `Section.statute` (`ppc`, `crpc`, `cpc`, or the lower-case title). A case path enters the prompt only when the passage names that case and is about the linked section
+- Qdrant-only chat still runs when Neo4j fails. `neo4j` is added to `degraded_sources`. Document-scoped chat does not walk the graph
+- A named section that the chunker split is joined from later chunks of the same file, stopping at the next section heading. PPC s.302 now includes clause (c) and its proviso. CrPC s.497 includes subsections (4) and (5). CPC s.9 includes its Explanation. These Pakistan Code copies stay under review; current consolidated status unverified. That is not a certification of current law
+- Lawyer-pilot recommendation remains limited. The four named sections can be retrieved with that disclosure. A law-report filename is commentary even when it quotes ordinance wording. User memory in the prompt is labeled as the user's notes, not a statute or holding
+- A question that asks for operative text, and retrieves only commentary or a comparative table, returns a disclosure and does not call the model. A holding question with no passage that states a holding does the same
+- Chat now reads the canonical Neo4j graph legal-gpt writes, Bolt `127.0.0.1:7688`, database `neo4j`, schema `canonical`. Qdrant is unchanged: `localhost:6333`, collection `legal_documents`. The previous graph on `7687` was not modified
+- A law-report filename such as `2003J14.txt` is not operative statutory text, even when the stored type says Ordinance and the page quotes “shall only be amended”. A journal sentence “the court held” is not `ACTUAL_JUDGMENT`. The story note uses the filename as well as the stored type, and says when the statutory text was not retrieved
+- Graph retrieval for legal research uses only public `legal_documents` chunks whose mention is still `verified`. After the 21 Oct audit, no `MENTIONS` edge remains `verified`. Commentary, saved answers, and case citations are `candidate`. PPC, CrPC, and CPC questions therefore get no graph authority and the operative-text disclosure when the code text is absent
+- This chatbot does not ingest the corpus graph. `Neo4jGraph.write` and `build_graph_writes` exist for story batches and are not called by chat
+
+## What Was Done This Session (source check and real answers)
+- Compared retrieved PPC ss.302 and 34, CrPC s.497, and CPC s.9 with the Pakistan Code PDF text layer. The legal words match. The phrase “punished with death for imprisonment for life” is one span in the PPC PDF, not an extraction rewrite
+- Page-bottom footnotes for CPC ss.5–7 were being carried into the section 9 passage. The model then treated the Devolution Act and Act XIX of 2023 as amendments to section 9. Unreferenced footnote lines are now dropped. A cited footnote, such as PPC s.302’s 2016 note, stays
+- Keyword rescue for section 9 was stopping on tables and other codes before the CPC chunk. Hits for the enactment named in the question are now read further down the keyword list and ranked first
+- Live `POST /api/v1/chat` with `deepseek-r1:32b`: section 9999 returned the gap in 8.9s. PPC s.302 returned in 299.4s and rewrote clause (b) as “either death or imprisonment for life”. CPC s.9 returned in 318.1s with the jurisdiction rule and Explanation, and the unsupported amendment attribution above. PPC s.34 and CrPC s.497 exceeded the 600s bound on a clear server and are inconclusive
+- Tests after the fixes: `tests/test_provision_continuation.py`, `tests/test_legal_fail_closed.py`, `tests/test_legal_entities.py`, `tests/test_rag_phase2.py` — 106 passed. `legal-gpt` `tests/test_canonical_graph.py` — 15 passed
+
+## What Was Done This Session (split-section retrieval)
+- PPC s.302 clause (c) was missing because the statute chunker split the section at the words “section 304” inside clause (b). Clause (c) and the proviso were in the next chunks of `pakistan-code/ppc.pdf::pages:106-110`, which do not repeat the heading `302.`
+- The same split left CrPC s.497(4) and (5) in the next chunk before s.498, and the CPC s.9 Explanation in the next chunk before s.10
+- Retrieval now copies only the following text of that same file up to the next section or Order heading. It does not re-ingest, rebuild Qdrant, or change embeddings. The next section’s chunk is not left beside the completed provision. A contents list is dropped once the operative section is present
+- Live retrieval through `RAGService` with a stub model, real Qdrant, and the currentness disclosure: PPC ss.302 and 34, CrPC s.497, and CPC s.9 returned the provision text above. Section 303, section 35, section 498, section 10, and CPC Order rules were not in those prompts
+- Tests: `tests/test_provision_continuation.py`, `tests/test_legal_fail_closed.py`, `tests/test_legal_entities.py` — 43 passed. Canonical graph test `test_enacted_text_stays_verified_and_other_mentions_do_not` — 1 passed. Passing tests do not make the copies current law
+
+## What Was Done This Session (Pakistan Code retrieval)
+- Live retrieval, stub model, real Qdrant. Each answer starts with the under-review disclosure. DeepSeek R1 was not called
+- PPC s.302: `pakistan-code/ppc.pdf::pages:106-110`, page 106, Pakistan Penal Code, DIRECT_STATUTE, includes “Punishment of qatl-i-amd” and “punished with death”. Clause (c) continues on the next chunk and was not in the top results
+- PPC s.34: same PDF, pages 36-40, page 36, DIRECT_STATUTE, common-intention wording
+- CrPC s.497: `pakistan-code/crpc.pdf::pages:166-170`, DIRECT_STATUTE, non-bailable bail text. The chunk has no single page marker; the file locator is pages 166-170
+- CPC s.9: `pakistan-code/cpc.pdf::pages:11-15`, DIRECT_STATUTE, “Courts to try all civil suits unless barred”. Order rules numbered 9 are not treated as that section
+- These copies are not labeled current. Canonical mentions of them stay `candidate`
+
+## What Was Done This Session (readiness pass)
+- Confirmed the running chatbot reads Qdrant `localhost:6333` / `legal_documents` and Neo4j Bolt `127.0.0.1:7688`, database `neo4j`, schema `canonical`, embeddings `nomic-embed-text:latest`. No collection rebuild and no code ingestion
+- Live retrieval with a stub model, real Qdrant and Neo4j, no DeepSeek R1 answer:
+  - PPC s.302: `generation_skipped=evidence_gap`. One chunk, `1991J327.txt`, Research Paper, COMMENTARY. Answer states the operative text was not retrieved
+  - PLD 1996 SC 1 holding: zero chunks, gap that no passage states a holding
+  - CrPC s.497: zero chunks, gap
+  - CPC s.9: Research Paper chunks, CASE_REFERENCE_ONLY and COMMENTARY, gap
+  - Imaginary section 9999: gap, model not called
+  - Commentary on qatl-i-amd: model called twice (stub returned `PROBE`). Top files `1994J1.txt`, `1993J7.txt`, `1991J324.txt`; statuses CASE_REFERENCE_ONLY and COMMENTARY
+- A stabbing-death story routes to story analysis. Live retrieval, without the extraction or answer model, attached candidate sections 401, 300, and 304 from `1991J8.txt` (Ordinance), `1991J324.txt` (Ordinance), `1995J3.txt` (Report), and `2004J4501.txt` (Research Paper). The counsel record says statutory text was not retrieved and the material is SECONDARY_SOURCE. It does not retrieve PPC section 302
+- User-memory prompt now says the notes are not a statute, a judgment, or a verified holding. `tests/test_legal_fail_closed.py::test_user_memory_is_not_labeled_as_legal_authority` passed
+- Access and evidence suites in one run: `tests/test_legal_fail_closed.py`, `tests/test_chat_authorization.py`, `tests/test_production_hardening.py`, `tests/test_rag_phase1.py`, `tests/test_story_analysis.py`, `tests/test_legal_entities.py` — 94 passed, then the new memory test failed on a missing `history` argument and passed after that fix. Passing tests do not make the chatbot legally reliable
+- Pakistan Code still marks the PPC, CrPC, and CPC consolidations Under Review. No Gazette or finished official text was ingested
 
 ## What Was Done This Session
-- Library document merge: overlap-aware stitch + clean document-start seed; paginated Qdrant scroll
-- UI display reflow fills width but keeps headings / blank lines
-- Verified `2000J8` / `a4fdab6fd0bcdf55` → full text starts at `CLOG ON DISCRETION`, single `one kilowatt`
+- Audited the live request path, the running Neo4j graph, and representative retrieval without generating a DeepSeek R1 answer
+- Confirmed graph evidence can reach the prompt, and that several graph-only relationship types are never read at answer time
+- Graph census before a later test write: 25,330 nodes and 47,365 relationships. Labels: Source 21,707, Section 1,646, Law 669, Article 611, Case 515, Rule 136, Clause 31, Schedule 12, Court 3. Relationships: CONTAINS 20,369, HAS_SOURCE 11,037, MENTIONED 8,692, MENTIONS 4,836, BELONGS_TO 2,395, DECIDED 36. No `APPLIED`, `FOLLOWED`, `OVERRULED`, `AMENDS`, or `REPEALS`
+- Of 3,516 source point ids linked by `MENTIONS` or `HAS_SOURCE`, 3,515 exist in Qdrant `legal_documents` with non-empty text. One id is missing. 1,330 Source nodes have an empty `qdrant_point_id`; they are parent sources, not retrieval points
+- Retrieval latency was about 156–1,175 ms for Qdrant and 2–35 ms for most graph walks. The citation walk and the two-section walk were about 500–608 ms. No model generation was timed
+- Fixed two reader defects: enactment-blind section matching, and case paths accepted when the passage never names the case. Tests: `tests/test_relational_retrieval.py` and `tests/test_phase3_regressions.py`, 23 passed. These tests do not establish legal accuracy
+- Running `tests/test_legal_graph.py` executed `test_neo4j_round_trip_when_the_database_is_up`, which writes a story fixture and failed before its own cleanup. Those nodes are still in the database. They were not deleted, because this audit was not allowed to delete graph data. Keys are under `story:52998ba1c225b078`, plus `section:302`, `section:379`, `section:506`, `source:1991J8.txt`, `source:ppc-379.txt`, `source:commentary-506.txt`, and `law:pakistan-penal-code`
+
+## What Was Done This Session (lawyer-testing follow-up)
+- Operative-text check now treats a labeled subsection such as 122(5) as covering a question about section 122, and treats “shall only be amended” as enacted wording. A cross-reference and a comparative table still do not count
+- When the first search has no operative text for a named section, a second Qdrant query looks for that section’s enacted wording and keeps only `DIRECT_STATUTE`, `ORDINANCE_TEXT`, or `RULE_TEXT`
+- If every requested section still lacks operative text, or a holding question has no `ACTUAL_JUDGMENT`, the chat returns the gap and skips generation (`generation_skipped=evidence_gap`)
+- A question naming two sections walks each section in Neo4j and searches for the one the first pass missed. A case-to-section graph edge is kept only when that source chunk also `MENTIONS` the provision. A stored mention is labeled in the prompt as a mention, not a holding
+- Live probe with a stub model, real Qdrant and Neo4j, no DeepSeek R1 generation:
+  - PPC s.302, and PPC ss.302 and 34: disclosure, model not called. Retrieved kind was Research Paper
+  - “What did the Supreme Court hold in PLD 1996 SC 1?”: disclosure that no retrieved passage states a holding
+  - ITO 2001 s.122, before the reporter-file rule: the model was called because `2003J14.txt` and `2003J1024.txt` quoted amendment wording. Those filenames are now commentary, not operative ordinance text
+- Targeted Qdrant queries for CrPC s.497, CPC s.9, PPC ss.34 and 302 still return commentary, amendment notes, or mentions. They do not return the Codes’ operative sections
+- Tests: `tests/test_legal_fail_closed.py`, `tests/test_relational_retrieval.py`, `tests/test_phase3_regressions.py` — 55 passed. Passing tests do not make the chatbot legally reliable
 
 ## In Progress / Half Done
-- Deploy/restart **server** so production picks up `library_document_service` merge fix
+- The story-fixture nodes above are still in Neo4j. A PPC-scoped question does not match `section:302`, because that node has no `statute`. A bare section number can
+- `Rule`, `Clause`, and `Schedule` nodes are stored and are not matched by `RELATED_RECORDS`, which only matches `Section` and `Article`
 
 ## Next Steps (Do This First When You Return)
-1. Deploy/restart remote API with latest `app/services/library_document_service.py`
-2. Re-open Resources for 2000J8 and confirm text does not start with `erson`
+1. Go-live draft (16 Nov): closed internal release only. Hosted chat model, `LLM_TIMEOUT=120`, one worker, loopback Qdrant/Ollama. Product copy must say research aid, unverified consolidations, and fail-closed gaps. Lawyer pilot stays NO-GO until PPC/CrPC/CPC operative text is in `legal_documents` and a full `/api/v1/chat` answer is re-measured.
+2. Speed: for statute lookups, cap 32B `num_predict` (same idea as the 14B cap), turn off two-stage reasoning, stop duplicating the system prompt, set `num_ctx` to the packed prompt, reuse one embedding for retrieval and memory, and save memory after the response is sent. A non-reasoning chat model is the larger win.
+2. Do not treat the Pakistan Code copies as current. A lawyer test can use PPC ss.302 and 34, CrPC s.497, and CPC s.9 only with the unverified-currentness disclosure. Review a real model answer before a pilot; this pass used a stub model
+2. Remove only the story-fixture nodes on Bolt 7687, after an explicit decision to delete those keys. The chatbot does not read that store
+3. Do not start a lawyer pilot that expects operative code answers or verified holdings until those texts exist in `legal_documents`
 
 ## Known Issues / Blockers
-- Server on old merge code shows overlapping child windows (mid-word `erson…`) as the file
-- Docker Desktop must be running for local Qdrant
+- Section 302 of the PPC is one node, `section:ppc:302`, with 9 `MENTIONS` and 5 `MENTIONED` cases. The linked passages are research papers and the 1990 ordinance comparative table, not the operative section. No Act-typed source mentions a `ppc` section
+- Every `MENTIONS` and `MENTIONED` edge is `status=candidate`. The stored evidence is a boilerplate sentence, not a quotation. There is no verified judicial treatment
+- 499 sections have an empty statute (`section:unscoped:…`). 321 section numbers are duplicated (1,275 nodes). 195 numbers occur under more than one non-empty statute. Statute text is often a sentence fragment, including an OCR spelling `lncome tax ordinance`
+- 60 cases have no `HAS_SOURCE`. 479 of 515 cases have no `DECIDED` court. Only three Court nodes exist
+- Indexes and uniqueness constraints are on `key` only, including labels that had no nodes (`Act`, `LegalConcept`, `Story`). There is no index on `section`, `statute`, `citation`, or `qdrant_point_id`
+- `PLD 1996 SC 1` has 14 source chunks in `2000J9.txt`. One footnotes chunk names the citation. The chunks returned first do not. The graph cannot separate a holding from a citation list
+- A question that names no section and no citation does not walk the graph unless a retrieved passage states one. An unsupported imaginary statute produced no graph records and still returned unrelated Qdrant hits
+- Full `pytest tests` was not run. `test_neo4j_round_trip_when_the_database_is_up` still writes into the live graph and reads back through a 5,000-edge export
 
 ## Key Decisions & Context
-- Child chunks are sliding windows; never return a single mid-doc child as the file
-- Stitch chunk-by-chunk with overlap; parent is a candidate; longest clean start wins
-- Corpus ids are hex hashes (e.g. `a4fdab6fd0bcdf55`), not Postgres UUIDs
-- Local stack: UI `:5173` → LegalGPT `:8001` → Gemini + Ollama embed + Qdrant `:6333`
+- Qdrant stays the text index. Neo4j stores relationships. legal-gpt writes the corpus. This chatbot reads it
+- `section:{statute}:{number}` is the enactment-aware id. The reader now uses it when the question names one enactment. A bare section number is still ambiguous on purpose
+- A mention is not `APPLIED`. The prompt may describe a case link only when the same passage names the case
+- Neo4j does not decide guilt, the offence, or the punishment
+---

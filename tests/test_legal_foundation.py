@@ -91,8 +91,21 @@ class TestAuthorityClassification:
             source_type="legal",
             document_type="judgment",
             court="Supreme Court",
+            text=(
+                "It is held that the appeal is dismissed. "
+                "PLD 1991 SC 10."
+            ),
         )
         assert authority == AuthorityType.SUPREME_COURT
+
+    def test_judgment_label_without_a_decision_is_not_the_court(self):
+        authority = classify_authority(
+            source_type="legal",
+            document_type="judgment",
+            court="Supreme Court",
+            text="The minister explained the amendment to the audience.",
+        )
+        assert authority != AuthorityType.SUPREME_COURT
 
 
 class TestEvidenceEngine:

@@ -12,6 +12,18 @@ from app.vector.qdrant import qdrant_service
 router = APIRouter(tags=["Health"])
 
 
+async def _neo4j_ok() -> bool:
+    """Report connectivity without making readiness depend on Neo4j."""
+    if not settings.neo4j_configured:
+        return False
+    try:
+        from app.graph.service import legal_graph
+
+        return await legal_graph.health()
+    except Exception:
+        return False
+
+
 @router.get("/health", include_in_schema=False)
 async def health() -> dict[str, str]:
     return {"status": "ok"}
@@ -111,6 +123,10 @@ async def ready() -> JSONResponse:
                 "endpoint": qdrant_endpoint_label(),
                 "collection": settings.LEGAL_QDRANT_COLLECTION,
                 "ok": bool(checks["qdrant"]),
+            },
+            "neo4j": {
+                "configured": settings.neo4j_configured,
+                "ok": await _neo4j_ok(),
             },
         },
         "qdrant_endpoint": qdrant_endpoint_label(),

@@ -52,23 +52,12 @@ Be rigorous: a chunk mentioning a section alone does not establish a multi-part 
 
 
 STAGE2_INSTRUCTION = """
-FINAL ANSWER GENERATION
+FINAL ANSWER
 
-Using ONLY the internal evidence analysis above and the retrieved source blocks,
-write the professional legal answer for the user.
-
-Rules:
-- Return ONLY the final answer — no analysis memo, no chain-of-thought.
-- Ground every legal proposition in retrieved evidence.
-- Distinguish "The law provides..." from "The article argues..." from "The court held..."
-- If evidence is partial or authorities disagree, qualify briefly in your own words.
-  Do NOT open with canned lines about "No matching document", "provisional guidance",
-  or "Retrieved authorities may reflect conflicting positions".
-- Use [Source N] inline citations matching the numbered evidence blocks.
-- Do NOT add a trailing Sources/References section.
-- Do NOT invent authorities, sections, cases, quotes, dates, or holdings.
-- Follow any RESPONSE LANGUAGE instruction in the user prompt.
-- Preserve legal terms, section numbers, and citations exactly.
+Write only the user-facing answer from the supplied evidence and its labels.
+No memo, no chain-of-thought, no [Source N] markers, and no Sources list.
+Do not invent a holding or give personal legal advice.
+Follow the system instructions and any response-language instruction.
 """
 
 

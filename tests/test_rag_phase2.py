@@ -163,7 +163,14 @@ class TestEvidenceStrength:
 class TestClaimGrounding:
     def test_supported_section_claim(self):
         validator = ClaimGroundingValidator()
-        chunks = [_chunk(text="Section 302 of the Pakistan Penal Code")]
+        chunks = [
+            _chunk(
+                text=(
+                    "Section 302 of the Pakistan Penal Code provides "
+                    "punishment for murder."
+                )
+            )
+        ]
         sources = [_source(1, excerpt=chunks[0].text)]
         result = validator.validate(
             "Section 302 provides punishment for murder.",
@@ -172,6 +179,18 @@ class TestClaimGrounding:
         )
         assert result.status == GroundingStatus.STRONG
         assert result.unsupported_claims == []
+
+    def test_section_number_does_not_prove_punishment(self):
+        validator = ClaimGroundingValidator()
+        chunks = [_chunk(text="Section 302 of the Pakistan Penal Code")]
+        sources = [_source(1, excerpt=chunks[0].text)]
+        result = validator.validate(
+            "Section 302 provides punishment for murder.",
+            chunks=chunks,
+            sources=sources,
+        )
+        assert result.status != GroundingStatus.STRONG
+        assert result.unsupported_claims or result.partial_claims
 
     def test_unsupported_section_claim(self):
         validator = ClaimGroundingValidator()
