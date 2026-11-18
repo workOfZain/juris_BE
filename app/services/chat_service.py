@@ -60,6 +60,7 @@ from app.story.counsel import counsel_answer
 from app.story.detect import looks_like_incident_story
 from app.story.present import story_chat_text, story_citations
 from app.story.service import StoryAnalysisService
+from app.rag.legal_resources import resources_for_story
 
 
 logger = logging.getLogger(__name__)
@@ -513,6 +514,9 @@ class ChatService:
             answer = ""
         if not answer:
             answer = story_chat_text(story)
+        sources = resources_for_story(story)
+        if sources not in answer:
+            answer = f"{answer.rstrip()}\n\n{sources}"
         story_quota = await self._record_user_tokens(
             user,
             self._estimate_request_tokens(question) // 4

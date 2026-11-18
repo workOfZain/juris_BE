@@ -113,6 +113,8 @@ def _stays_on_record(answer: str, result: StoryAnalysisResult) -> bool:
         return False
     if _unsupported_ingredient(answer, record):
         return False
+    if _invented_person(answer, result):
+        return False
     if _candidate_called_an_offence(answer, result):
         return False
     return not _unsupported_proposition(
@@ -149,6 +151,14 @@ _CONNECTED_OFFENCE = re.compile(
 _INGREDIENT_CLAIM = re.compile(
     r"(?i)\b(?:ingredients?\s+(?:are|include)|requirement of)\b(.{0,160})"
 )
+
+
+def _invented_person(answer: str, result: StoryAnalysisResult) -> bool:
+    """A person who is not in the story cannot be given an act."""
+    invented = re.compile(
+        r"(?i)\banother (?:individual|person|man|woman|accused|offender)\b"
+    )
+    return bool(invented.search(answer) and not invented.search(result.story))
 
 
 def _candidate_called_an_offence(answer: str, result: StoryAnalysisResult) -> bool:

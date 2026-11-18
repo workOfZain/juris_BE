@@ -9,7 +9,7 @@ from app.llm.base import BaseLLM
 from app.rag.repository import BaseRetriever
 from app.story.extract import acts_from_story, extract_acts
 from app.story.graph import build_graph, render_debug
-from app.story.issues import extract_issues
+from app.story.issues import extract_issues, named_section_issues
 from app.story.retrieve import retrieve_issues
 from app.story.schemas import StoryAnalysisResult
 
@@ -43,6 +43,7 @@ class StoryAnalysisService:
         llm_ms = (time.perf_counter() - started) * 1000
 
         issues = extract_issues(acts)
+        issues.extend(named_section_issues(story))
         retrievals, retrieval_ms = await retrieve_issues(
             self._retriever,
             issues,

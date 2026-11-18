@@ -36,6 +36,10 @@ _LABELED = re.compile(
     r"(\d{1,4}(?:\s*[-–—]?\s*[a-z](?![a-z]))?(?:\s*\(\s*[a-z0-9]+\s*\))*)"
     r"|(?<!\d)(\d{2,4})\s*,\s*P\s*\.?\s*P\s*\.?\s*C\b)"
 )
+_BARE_MENTION = re.compile(
+    r"(?i)\b(?:mentions?|cited|citation|listed)\b.{0,50}\b(?:section|sec\.?|s\.)\b"
+    r"|\b(?:section|sec\.?|s\.)\b.{0,40}\b(?:mentions?|cited|listed)\b"
+)
 _PUNISHMENT = re.compile(r"(?i)\b(punishable|liable to|punishes|shall be punished)\b")
 _OFF_TOPIC = re.compile(
     r"(?i)\b(commut|rash|negligent|compound|abettor|abetment|repugnant)\w*"
@@ -85,20 +89,9 @@ def verify_sections(
             if not many and _OFF_TOPIC.search(window) and not _issue_is_about_aside(issue):
                 continue
             if many:
-                local = text[match.start() : match.end() + 260]
-                concepts = _concepts_in(local, issue.legal_concepts)
-                if not concepts:
-                    continue
-                _keep_section(
-                    found,
-                    strength,
-                    section=section,
-                    evidence=EvidenceLabel.CANDIDATE,
-                    reason=_unverified_reason(),
-                    concepts=[],
-                    hit=hit,
-                    punishment=False,
-                )
+                # A list of section numbers is not a candidate for any one of them.
+                continue
+            if _BARE_MENTION.search(window):
                 continue
             concepts = _concepts_in(window, issue.legal_concepts)
             previous = _previous_sentence(text, match.start())

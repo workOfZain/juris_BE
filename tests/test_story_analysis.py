@@ -908,11 +908,10 @@ def test_stabbing_story_does_not_connect_section_381_to_murder():
     )
     verified = verify_sections(issue, [hit])
     by_section = {item.section: item for item in verified}
-    assert "381" in by_section
-    assert by_section["381"].evidence == EvidenceLabel.CANDIDATE
-    assert by_section["381"].concepts == []
-    assert "cannot yet be verified" in by_section["381"].reason
-    assert "murder" not in " ".join(by_section["381"].concepts)
+    assert "381" not in by_section
+    assert "300" in by_section
+    assert by_section["300"].concepts == []
+    assert "cannot yet be verified" in by_section["300"].reason
 
     result = StoryAnalysisResult(
         story=STABBING_STORY,
@@ -948,7 +947,7 @@ def test_stabbing_story_does_not_connect_section_381_to_murder():
     assert "cannot yet be verified" in combined
     assert "commentary-homicide.txt" in combined
     assert "page 12" in combined
-    assert "section 381" in combined
+    assert "section 381" not in combined
     assert "murder" not in visible.casefold()
 
 

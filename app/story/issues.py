@@ -12,6 +12,9 @@ _TAKE = re.compile(
     r"(?i)\b(took|taken|steal\w*|stole|stolen|snatch\w*|wallet|phone|mobile|cash)\b"
 )
 _THREAT = re.compile(r"(?i)\b(threat\w*|intimidat\w*|silence)\b")
+_HURT = re.compile(
+    r"(?i)\b(struck|strike|beat\w*|bruise\w*|swelling|hurt\w*|stick|slap\w*)\b"
+)
 
 
 def extract_issues(acts: list[ExtractedAct]) -> list[LegalIssue]:
@@ -144,6 +147,53 @@ def extract_issues(acts: list[ExtractedAct]) -> list[LegalIssue]:
             )
         )
 
+    hurt = [act for act in acts if _matches(act, _HURT) and act not in death]
+    if hurt and not death:
+        issues.append(
+            LegalIssue(
+                issue_id="issue-hurt",
+                related_act_ids=_ids(hurt),
+                description=(
+                    "Whether the blow and the described injury raise a hurt question. "
+                    "This does not decide the class of hurt."
+                ),
+                legal_concepts=["causing hurt", "hurt"],
+                facts_supporting_issue=_facts(hurt),
+                facts_missing=[
+                    "The story does not state a medicolegal class of hurt, a fracture, "
+                    "or which provision's ingredients are met."
+                ],
+                status=EvidenceLabel.POSSIBLE,
+            )
+        )
+
+    return issues
+
+
+def named_section_issues(story: str) -> list[LegalIssue]:
+    """A section the client named is its own question. It is not a finding."""
+    from app.rag.legal_entities import extract_sections
+
+    issues: list[LegalIssue] = []
+    for section in extract_sections(story)[:4]:
+        missing = []
+        if section == "34":
+            missing.append(
+                "The story does not state a prior plan or what each person knew or did."
+            )
+        issues.append(
+            LegalIssue(
+                issue_id=f"issue-section-{section}",
+                description=(
+                    f"Whether section {section}, in the wording retrieved for it, "
+                    "bears on these facts. Each person is considered separately. "
+                    "This does not decide liability."
+                ),
+                legal_concepts=[],
+                facts_missing=missing,
+                status=EvidenceLabel.POSSIBLE,
+            )
+        )
     return issues
 
 
@@ -168,6 +218,17 @@ def discovery_queries(issue: LegalIssue) -> list[str]:
         return [
             "Pakistan Penal Code criminal intimidation threatens to cause injury",
             "Pakistan Penal Code threatening a witness to stay silent",
+        ]
+    if issue.issue_id == "issue-hurt":
+        return [
+            "Pakistan Penal Code causing hurt punishment of hurt",
+            "Pakistan Penal Code voluntarily causing hurt",
+        ]
+    if issue.issue_id.startswith("issue-section-"):
+        section = issue.issue_id.removeprefix("issue-section-")
+        return [
+            f"section {section} of the Pakistan Penal Code whoever shall be punished",
+            f"section {section} of the Code of Criminal Procedure",
         ]
     return ["Pakistan Penal Code " + " ".join(issue.legal_concepts)]
 

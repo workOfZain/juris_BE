@@ -29,6 +29,7 @@ from app.story.schemas import (
     IssueRetrieval,
     LegalIssue,
     RetrievedSourceHit,
+    VerifiedSection,
 )
 from app.story.verify import review_cases, verify_sections
 
@@ -81,6 +82,8 @@ def _search_hint(act: ExtractedAct) -> str | None:
         return _PROPERTY
     if re.search(r"\b(held|hold|restrain|caught|grab|assist|pinned)\b", action):
         return _RESTRAINT
+    if re.search(r"\b(struck|strike|beat|bruise|swelling|hurt|stick|slap)\b", action):
+        return "Pakistan Penal Code causing hurt"
     if re.search(r"died|death|killed", result) or re.search(
         r"\b(stab|kill|shot|strangl)\w*", action
     ):
@@ -121,7 +124,9 @@ async def retrieve_issues(
                 item,
             )
             for item in retrievals
-            if item.sections and item.issue_id in by_issue
+            if item.sections
+            and item.issue_id in by_issue
+            and not item.issue_id.startswith("issue-section-")
         ]
     )
     await asyncio.gather(
@@ -134,7 +139,9 @@ async def retrieve_issues(
                 semaphore=semaphore,
             )
             for item in retrievals
-            if item.sections and item.issue_id in by_issue
+            if item.sections
+            and item.issue_id in by_issue
+            and not item.issue_id.startswith("issue-section-")
         ]
     )
     await asyncio.gather(
@@ -194,13 +201,97 @@ async def _retrieve_issue(
     # Keep each query's hits. Sorting by score alone can drop the definitional passage.
     # Exact copies collapse to the copy with stronger provenance.
     kept = _collapse_exact_hits(list(merged.values()))[: limit * len(queries)]
-    return IssueRetrieval(
+    record = IssueRetrieval(
         issue_id=issue.issue_id,
         search_queries=queries,
         hits=kept,
         sections=verify_sections(issue, kept),
         latency_ms=(time.perf_counter() - started) * 1000,
     )
+    if issue.issue_id.startswith("issue-section-"):
+        return await _named_section_record(
+            retriever,
+            issue,
+            record,
+            user_id=user_id,
+            semaphore=semaphore,
+        )
+    return record
+
+
+async def _named_section_record(
+    retriever: BaseRetriever,
+    issue: LegalIssue,
+    record: IssueRetrieval,
+    *,
+    user_id: str,
+    semaphore: asyncio.Semaphore,
+) -> IssueRetrieval:
+    """Use the named section's own wording, or say it was not retrieved.
+
+    Commentary that merely contains the number is not kept as the source.
+    """
+    from app.rag.legal_resources import is_contents_or_schedule
+
+    section = issue.issue_id.removeprefix("issue-section-")
+    query = (
+        f"section {section} of the Pakistan Penal Code "
+        "operative text whoever shall be punished"
+    )
+    record.search_queries.append(query)
+    try:
+        chunks = await _search(
+            retriever,
+            query,
+            user_id=user_id,
+            limit=4,
+            semaphore=semaphore,
+            filters={"section": section},
+        )
+    except Exception:
+        logger.exception("named section lookup failed for section %s", section)
+        chunks = []
+    linked: list[tuple[RetrievedSourceHit, str]] = []
+    for chunk in chunks:
+        if is_contents_or_schedule(chunk.text):
+            continue
+        hit = _hit_from_chunk(chunk, query)
+        ok, reason = statutory_linkage(
+            document_type=str(hit.metadata.get("document_type") or ""),
+            text=hit.analysis_text or hit.text_excerpt,
+            section=section,
+            law_name=str(hit.metadata.get("law_name") or "") or None,
+            year=hit.metadata.get("year") if isinstance(hit.metadata.get("year"), int) else None,
+            filename=hit.filename,
+        )
+        if ok:
+            linked.append((hit, reason))
+    if linked:
+        record.hits = [hit for hit, _reason in linked]
+        record.sections = [
+            VerifiedSection(
+                section=section,
+                evidence=EvidenceLabel.SUPPORTED,
+                concepts=[],
+                chunk_ids=[hit.chunk_id for hit, _reason in linked],
+                reason=linked[0][1],
+            )
+        ]
+        return record
+    record.hits = []
+    record.sections = [
+        VerifiedSection(
+            section=section,
+            evidence=EvidenceLabel.CANDIDATE,
+            concepts=[],
+            chunk_ids=[],
+            reason=(
+                "the statutory text was not retrieved, so this section's "
+                "applicability cannot yet be verified"
+            ),
+        )
+    ]
+    return record
 
 
 def _collapse_exact_hits(hits: list[RetrievedSourceHit]) -> list[RetrievedSourceHit]:

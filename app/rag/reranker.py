@@ -259,6 +259,17 @@ def _score_chunk(
             coverage = topic_hits / len(topic_terms)
             base *= 0.4 + 0.6 * min(1.0, coverage / 0.5)
 
+    from app.rag.legal_resources import is_contents_or_schedule
+
+    if is_contents_or_schedule(chunk.text):
+        base *= 0.45
+    filename = (chunk.filename or "").casefold()
+    asked = " ".join(query_terms)
+    if "penal" in asked and "procedure" not in asked and "crpc" in filename:
+        base *= 0.4
+    if "procedure" in asked and "penal" not in asked and "ppc" in filename:
+        base *= 0.4
+
     return round(
         base
         + keyword_boost

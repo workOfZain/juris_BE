@@ -1506,6 +1506,18 @@ class RAGService:
         )
 
         final_answer = guarded.answer
+        from app.rag.legal_resources import (
+            append_legal_resources,
+            drop_unknown_case_names,
+            drop_unverified_section_claims,
+            preserve_statutory_bar,
+            restore_statutory_wording,
+        )
+
+        final_answer = restore_statutory_wording(final_answer, chunks)
+        final_answer = drop_unknown_case_names(final_answer, chunks)
+        final_answer = drop_unverified_section_claims(final_answer, chunks, question)
+        final_answer = preserve_statutory_bar(final_answer, chunks)
         if (
             needs_legal_authority
             and not document_qa_mode
@@ -1517,6 +1529,13 @@ class RAGService:
 
             final_answer = missing_authority_answer(chunks)
             guarded.grounding_status = GroundingStatus.INSUFFICIENT
+        if len((final_answer or "").strip()) < 40:
+            from app.rag.answer_guard import GroundingStatus, evidence_gap_answer
+
+            gap = evidence_gap_answer(question, chunks)
+            if gap:
+                final_answer = gap
+                guarded.grounding_status = GroundingStatus.INSUFFICIENT
         # Belt-and-suspenders: never leave canned "no matching document" text
         # when retrieval actually returned sources/resources.
         if preliminary.get("sources") or chunks:
@@ -1526,8 +1545,10 @@ class RAGService:
         from app.rag.answer_guard import currentness_disclosure
 
         disclosure = currentness_disclosure(chunks)
-        if disclosure and disclosure not in final_answer:
+        gap_answer = "was not retrieved" in (final_answer or "").casefold()
+        if disclosure and disclosure not in final_answer and not gap_answer:
             final_answer = disclosure + "\n\n" + final_answer
+        final_answer = append_legal_resources(final_answer, chunks, question)
         if (
             "qdrant_embedding_model" in retrieval_metadata.degraded_sources
             and not chunks

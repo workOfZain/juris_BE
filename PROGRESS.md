@@ -2,7 +2,47 @@
 # Project Progress Log
 
 ## Last Updated
-Wednesday, Nov 18, 2026 — 17:45 (PKT)
+Wednesday, Nov 18, 2026 — 20:05 (PKT)
+
+## Evidence grounding after the lawyer audit
+The nine failures were traced before the prompts were rewritten.
+
+- Section 302 wording: `pakistan-code/ppc.pdf` pages 106–107 stores clause (b) as “punished with death for imprisonment for life”. The model wrote “or”. The answer is now put back to the stored word. This does not decide a later gazette.
+- Contents pages and CrPC schedules were outranking the enacted sentence in section search. Operative text is sorted first, and a contents page or the other Code is scored down when the question names one code.
+- Story verification kept every section number in a list, and a bare “mentions section 381”. Those are no longer candidates. A hurt blow now raises its own question and does not name a punishment. A section the client names, including section 34, is looked up on its own and stays unverified when the enacted text is absent.
+- Counsel that adds “another individual” who is not in the story is discarded.
+- A firm theft, robbery, or confession conclusion is removed when that section’s enacted text is not in the chunks. A party-style case name that is not in the passage is removed. A bail answer that omits “shall not be so released” has that stored sentence added, and the FIR stays an allegation.
+- Every legal answer now ends with Sources. Only a provision or a judgment passage is listed, with the code, section, file, and page. A contents page is not listed. If nothing supports the point, the note says no supporting resource was retrieved.
+- A gap answer for a missing section, such as 9999, no longer opens with the “this text is reproduced” disclosure.
+
+Tests: `tests/test_audit_grounding.py` and `tests/test_story_analysis.py` — 33 passed. `tests/test_legal_fail_closed.py`, `tests/test_provision_continuation.py`, `tests/test_rag_phase1.py`, and `tests/test_retrieval_resilience.py` were run with them.
+
+## Next Steps (Do This First When You Return)
+1. Deploy and retest the nine audit questions on the live site. Section 302 must say “death for imprisonment for life” unless the stored page itself changes.
+2. Confirm a stick-bruise question raises hurt and does not invent a section, and that the lane-shooting question addresses section 34 without sections 300, 304, and 381.
+
+## Lawyer audit (local engine, 18 Nov)
+Nine fresh questions were put through the same RAG and story services the chatbot uses, with local `deepseek-r1:32b` and the local Qdrant library. The HTTP app was not started: Postgres is not running. The live site was not logged into.
+
+- Section 302: usable clause structure from `ppc.pdf` pages 106–110, including the section 304 proof condition and the fasad-fil-arz proviso. The retrieved sentence says “death for imprisonment for life”; the answer says “or”.
+- Section 381: correctly separates Penal Code theft by a clerk or servant (up to seven years and fine) from CrPC execution of a confirmed death sentence.
+- Section 9999: refuses to describe an offence.
+- Stabbing story: no guilt and no “381 is murder”, but the note invents another person who caused the death and still lists 381.
+- Stick bruise: no hurt section and no missing-fact analysis.
+- Phone snatch: concludes theft and excludes robbery without the operative text of sections 378 and 390.
+- Police-station confession: states a firm bar and names “Zahi Ruddin vs Emperor (1947)”, which is not in the retrieved excerpts. The retrieved judgment file is `1947PC3` discussing section 162.
+- Lane shooting: the section 34 question is not answered. The note returns sections 300, 304, and 381.
+- Bail under section 497: the answer begins at the provisos, does not quote the statutory bar, and treats a bare FIR as a reason bail could be considered.
+
+## Next Steps (Do This First When You Return)
+1. Stop story mode from adding section 381 to a death narrative, and stop counsel from adding a person who is not in the facts.
+2. When a narrative also asks about section 34 or bail, answer that question from its own retrieved text.
+3. Do not let a firm theft, robbery, confession, or bail conclusion stand unless the operative wording is in the retrieved passage.
+
+## Lawyer evaluation (local, 18 Nov, 17:55)
+- Stabbing story, sentence split, then the local model wrote the note in about five minutes. It does not find guilt or a punishment. It does not call section 381 murder. Sections 300, 304, and 381 are candidates whose applicability cannot be verified. Missing facts are A's intent or knowledge, and any plan or knowledge on C's part.
+- A direct section filter does find `pakistan-code/ppc.pdf` pages 106–110 for 300, 302, and 304, and pages 136–140 plus the contents entry for 381. The story verifier did not accept those chunks as the operative provision, so the note never quotes them. The same filter for 381 also returns CrPC section 381, which is execution of a death sentence, not theft.
+- The client-facing note drops the file names that the record had (`1991J8.txt`, `1995J3.txt`). A plain "what is section 302" search, without the chat reranker, ranked a 1991 journal and contents pages ahead of the Code body.
 
 ## Current State
 - Section 302 chat retrieval is unchanged. The last live answer used `pakistan-code/ppc.pdf` pages 106–110, with empty `degraded_sources`. Neo4j health was true. Embeddings and the Qdrant collection are unchanged.
@@ -21,8 +61,9 @@ Wednesday, Nov 18, 2026 — 17:45 (PKT)
 - This grounding fix is local. It is not on https://app.juris.pk/ until the next upload.
 
 ## Next Steps (Do This First When You Return)
-1. Deploy this build and retest the stabbing story on the live site. Section 381 must not be described as murder, and sections 300 and 304 must say applicability cannot yet be verified unless their statutory text is actually retrieved.
-2. Leave the working section 302 retrieval as it is unless that live retest regresses.
+1. Deploy this build and retest the stabbing story on the live site. Section 381 must not be described as murder.
+2. The story lookup already finds `ppc.pdf` pages 106–110 and still rejects them as the provision. Decide whether that chunk should count as the retrieved text of sections 300, 302, and 304 before quoting any punishment.
+3. Leave the working section 302 chat path as it is unless a live retest regresses.
 
 ## Known Issues / Blockers
 - The live stabbing answer from 17:22 still has the old 381/murder wording until this build is deployed.

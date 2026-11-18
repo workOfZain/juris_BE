@@ -38,6 +38,27 @@ def _named_enactment_present(chunks: list[RetrievedChunk], query: str | None) ->
     return any(same_enactment(asked, chunk.law_name) for chunk in chunks)
 
 
+def _prefer_operative_text(
+    chunks: list[RetrievedChunk],
+    section: str,
+) -> list[RetrievedChunk]:
+    """Put the enacted sentence ahead of a contents page or a schedule."""
+    from app.rag.legal_resources import is_contents_or_schedule
+
+    def rank(chunk: RetrievedChunk) -> int:
+        text = chunk.text or ""
+        if is_contents_or_schedule(text):
+            return 2
+        if text_has_section(text, section) and re.search(
+            r"(?i)\b(?:whoever|shall be punished|shall be liable)\b",
+            text,
+        ):
+            return 0
+        return 1
+
+    return sorted(chunks, key=rank)
+
+
 def _prefer_named_enactment(
     chunks: list[RetrievedChunk],
     query: str | None,
@@ -460,6 +481,7 @@ class QdrantRetriever(BaseRetriever):
                     collected.append(chunk)
                 if _named_enactment_present(collected, query) and len(collected) >= limit:
                     break
+            collected = _prefer_operative_text(collected, section)
             collected = _prefer_named_enactment(collected, query)[:limit]
             if collected and qdrant_service.legal_collection not in metadata.collections_queried:
                 metadata.collections_queried.append(
