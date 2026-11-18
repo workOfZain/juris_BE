@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import logging
 import time
 
 from app.llm.base import BaseLLM
 from app.rag.repository import BaseRetriever
-from app.story.extract import extract_acts
+from app.story.extract import acts_from_story, extract_acts
 from app.story.graph import build_graph, render_debug
 from app.story.issues import extract_issues
 from app.story.retrieve import retrieve_issues
 from app.story.schemas import StoryAnalysisResult
+
+logger = logging.getLogger(__name__)
 
 
 class StoryAnalysisService:
@@ -27,7 +30,16 @@ class StoryAnalysisService:
         user_id: str = "story-analysis",
     ) -> StoryAnalysisResult:
         started = time.perf_counter()
-        acts, llm_calls = await extract_acts(self._llm, story)
+        llm_calls = 0
+        try:
+            acts, llm_calls = await extract_acts(self._llm, story)
+        except Exception:
+            logger.warning(
+                "Story model split failed; using the sentences",
+                exc_info=True,
+            )
+            acts = acts_from_story(story)
+            llm_calls = 0
         llm_ms = (time.perf_counter() - started) * 1000
 
         issues = extract_issues(acts)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import time
@@ -134,7 +135,10 @@ class LegalGraphService:
         records: list = []
         try:
             for item in plans:
-                records.extend(await walk(item))
+                records.extend(await asyncio.wait_for(walk(item), timeout=3))
+        except TimeoutError:
+            logger.warning("Legal graph traversal timed out")
+            return GraphRead(unsupported=plan.unsupported, failure="neo4j_timeout")
         except Exception as exc:
             logger.warning("Legal graph traversal failed", exc_info=True)
             return GraphRead(
@@ -216,7 +220,11 @@ class LegalGraphService:
         if self._concept_cache is not None and now - self._concept_cache[0] < 300:
             return self._concept_cache[1]
         try:
-            names = [str(name) for name in await listing() if name]
+            listed = await asyncio.wait_for(listing(), timeout=2)
+            names = [str(name) for name in listed if name]
+        except TimeoutError:
+            logger.warning("Legal concept list timed out")
+            return []
         except Exception:
             logger.warning("Legal concept list failed", exc_info=True)
             return []

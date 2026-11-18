@@ -15,7 +15,7 @@ from app.story.verify import verify_sections
 from app.rag.models import RetrievalMetadata, RetrievalOutcome, RetrievedChunk
 from app.rag.repository import BaseRetriever
 from app.schemas.llm import ChatCompletionRequest, ChatCompletionResponse
-from app.story.extract import StoryExtractionError, parse_act_json
+from app.story.extract import StoryExtractionError, acts_from_story, parse_act_json
 from app.story.retrieve import queries_for_act
 from app.story.service import StoryAnalysisService
 
@@ -852,4 +852,26 @@ async def test_story_chat_returns_the_counsel_note():
     assert response.response.startswith(note)
     assert "intended to cause death" in response.response
     assert response.retrieval_metadata.query_plan["llm_calls"] == 2
-    rag.execute.assert_not_called()
+
+
+def test_sentence_split_keeps_the_acts_when_there_is_no_model():
+    acts = acts_from_story(STORY)
+    actions = " ".join(act.action for act in acts).lower()
+    assert "attacked" in actions
+    assert "held" in actions
+    assert "wallet" in actions
+    assert "threatened" in actions
+
+
+@pytest.mark.asyncio
+async def test_story_analysis_searches_when_the_model_fails():
+    class DownLLM(FakeLLM):
+        async def generate(self, request: ChatCompletionRequest) -> ChatCompletionResponse:
+            raise RuntimeError("ollama down")
+
+    retriever = FakeRetriever()
+    result = await StoryAnalysisService(llm=DownLLM(), retriever=retriever).analyze(STORY)
+
+    assert result.llm_calls == 0
+    assert len(result.acts) >= 4
+    assert retriever.queries

@@ -58,7 +58,6 @@ from app.services.query_router import (
 from app.services.contract_analysis_service import ContractAnalysisService
 from app.story.counsel import counsel_answer
 from app.story.detect import looks_like_incident_story
-from app.story.extract import StoryExtractionError
 from app.story.present import story_chat_text, story_citations
 from app.story.service import StoryAnalysisService
 
@@ -490,12 +489,20 @@ class ChatService:
                 llm=rag._llm,
                 retriever=rag._retriever,
             ).analyze(question, user_id=str(user.id))
-        except StoryExtractionError as exc:
-            logger.exception("Story extraction failed user=%s", user.id)
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="The story could not be split into acts. Try sending it again.",
-            ) from exc
+        except Exception:
+            logger.exception("Story analysis failed user=%s", user.id)
+            return await self._finish_without_llm(
+                user=user,
+                conversation=conversation,
+                payload=payload,
+                answer=(
+                    "The story could not be analysed. No offence, section, "
+                    "or punishment is stated. Send the narrative again in a "
+                    "few short sentences."
+                ),
+                created_new_conversation=created_new_conversation,
+                grounding_status="insufficient",
+            )
 
         counsel_used = False
         try:

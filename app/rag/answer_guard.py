@@ -1083,6 +1083,24 @@ def partial_evidence_note(question: str, chunks: list | None) -> str:
     )
 
 
+def retrieval_failure_answer(
+    degraded: list[str] | None,
+    *,
+    has_chunks: bool,
+) -> str | None:
+    """Say the search failed. Do not describe that as a missing statute."""
+    if has_chunks:
+        return None
+    names = {str(item) for item in (degraded or [])}
+    if not names.intersection({"embeddings", "retrieval", "all", "legal"}):
+        return None
+    return (
+        "The legal library could not be searched, so this answer does not "
+        "state a section, a holding, or a punishment. "
+        "This is a search failure, not a finding that the text is absent."
+    )
+
+
 def missing_authority_answer(chunks: list | None = None) -> str:
     """State the gap. Do not fill it with a rule."""
     if not chunks:

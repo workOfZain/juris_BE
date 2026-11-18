@@ -380,6 +380,10 @@ class Neo4jGraph:
             return bool(record and record["ok"] == 1)
         except Exception:
             logger.warning("Neo4j health check failed", exc_info=True)
+            try:
+                await self.close()
+            except Exception:
+                logger.debug("Neo4j driver reset failed", exc_info=True)
             return False
 
     async def write(self, batch: GraphBatch) -> None:
@@ -626,7 +630,9 @@ def _get_driver():
         _driver = AsyncGraphDatabase.driver(
             settings.NEO4J_URI,
             auth=(settings.NEO4J_USER, settings.NEO4J_PASSWORD),
-            connection_timeout=3.0,
+            connection_timeout=2.0,
+            connection_acquisition_timeout=2.0,
+            max_transaction_retry_time=2.0,
         )
         _driver_loop = loop
     return _driver

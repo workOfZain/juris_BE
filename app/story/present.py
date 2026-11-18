@@ -16,9 +16,13 @@ def story_chat_text(result: StoryAnalysisResult) -> str:
         "Each question was searched on its own. "
         "The sections and cases below are candidates from retrieved passages. "
         "They are not a finding of guilt, a confirmed offence, or a punishment.",
-        "",
-        "Acts",
     ]
+    if result.llm_calls == 0:
+        lines.append(
+            "The model did not split the story, so these acts follow the "
+            "sentences that say what someone did."
+        )
+    lines.extend(["", "Acts"])
     for index, act in enumerate(result.acts, start=1):
         who = act.actor or "Someone"
         victim = f" against {act.victim}" if act.victim else ""

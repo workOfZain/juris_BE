@@ -290,9 +290,9 @@ class Settings(BaseSettings):
     EMBEDDING_DIMENSIONS: int | None = None
 
 
-    # Local DeepSeek R1 32B often needs 20–50 minutes (hidden thinking +
-    # answer). Hosted APIs should set LLM_TIMEOUT=120. If this is still
-    # 1800/3600 when LLM_PROVIDER is online, it is remapped to 120.
+    # Local DeepSeek R1 often thinks for many minutes. Hosted APIs should
+    # set LLM_TIMEOUT=120. A local provider below 3600 is raised to 3600.
+    # An online provider left at 1800 or 3600 is lowered to 120.
     LLM_TIMEOUT: int = 3600
 
     # Keep the local model loaded between questions. The first call still

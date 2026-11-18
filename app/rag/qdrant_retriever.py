@@ -212,8 +212,31 @@ class QdrantRetriever(BaseRetriever):
             qdrant_service.legal_collection,
         )
 
-        vector = await self.embedding.embed_query(query)
+        vector = None
+        try:
+            vector = await self.embedding.embed_query(query)
+        except Exception as exc:
+            logger.warning(
+                "Query embedding failed; keyword section search still runs (%s)",
+                type(exc).__name__,
+            )
+            if "embeddings" not in metadata.degraded_sources:
+                metadata.degraded_sources.append("embeddings")
+
         tier_chunks: list[RetrievedChunk] = []
+
+        if vector is None and (document_scoped or skip_legal_corpus):
+            return await finalize_retrieval(
+                query=query,
+                chunks=[],
+                filters=filters,
+                metadata=metadata,
+                limit=total_limit,
+                legal_limit=legal_limit,
+                conversation_limit=conversation_limit,
+                matter_limit=matter_limit,
+                document_task=skip_legal_corpus,
+            )
 
         if document_scoped:
             tier_chunks.extend(
@@ -252,7 +275,7 @@ class QdrantRetriever(BaseRetriever):
                     query=query,
                 )
             )
-            if not corpus_only:
+            if not corpus_only and vector is not None:
                 tier_chunks.extend(
                     await self._search_private_tiers(
                         vector=vector,
@@ -326,53 +349,57 @@ class QdrantRetriever(BaseRetriever):
         if limit <= 0:
             return []
 
-        try:
-            legal_filter = QdrantFilterBuilder.legal_metadata(filters)
-            # Pull a wider candidate pool so reranking can drop lookalike
-            # passages. The evidence selector still keeps `limit` chunks.
-            candidate_limit = max(limit, min(limit * 3, 24))
-            points = await self.client.query_points(
-                collection_name=qdrant_service.legal_collection,
-                query=vector,
-                query_filter=legal_filter,
-                limit=candidate_limit,
-            )
-            if (
-                not points.points
-                and filters
-                and filters.get("year")
-            ):
-                # A document-year filter that matches nothing must not wipe
-                # the search. Keep the year as a ranking hint only.
-                logger.info(
-                    "No Qdrant hits for document year %s; searching without that filter",
-                    filters.get("year"),
-                )
-                relaxed = {key: value for key, value in filters.items() if key != "year"}
+        vector_chunks: list[RetrievedChunk] = []
+        if vector is not None:
+            try:
+                legal_filter = QdrantFilterBuilder.legal_metadata(filters)
+                # Pull a wider candidate pool so reranking can drop lookalike
+                # passages. The evidence selector still keeps `limit` chunks.
+                candidate_limit = max(limit, min(limit * 3, 24))
                 points = await self.client.query_points(
                     collection_name=qdrant_service.legal_collection,
                     query=vector,
-                    query_filter=QdrantFilterBuilder.legal_metadata(relaxed),
+                    query_filter=legal_filter,
                     limit=candidate_limit,
                 )
-            metadata.collections_queried.append(
-                qdrant_service.legal_collection
-            )
-            vector_chunks = self._convert_points(
-                points.points,
-                source_type=SourceType.LEGAL.value,
-            )
-            keyword_chunks = await self._keyword_section_hits(
-                filters=filters,
-                limit=limit,
-                metadata=metadata,
-                query=query,
-            )
-            return _merge_chunks(vector_chunks, keyword_chunks)
-        except Exception:
-            logger.exception("Legal corpus retrieval failed")
-            metadata.degraded_sources.append(SourceType.LEGAL.value)
-            return []
+                if (
+                    not points.points
+                    and filters
+                    and filters.get("year")
+                ):
+                    # A document-year filter that matches nothing must not wipe
+                    # the search. Keep the year as a ranking hint only.
+                    logger.info(
+                        "No Qdrant hits for document year %s; searching without that filter",
+                        filters.get("year"),
+                    )
+                    relaxed = {
+                        key: value for key, value in filters.items() if key != "year"
+                    }
+                    points = await self.client.query_points(
+                        collection_name=qdrant_service.legal_collection,
+                        query=vector,
+                        query_filter=QdrantFilterBuilder.legal_metadata(relaxed),
+                        limit=candidate_limit,
+                    )
+                if qdrant_service.legal_collection not in metadata.collections_queried:
+                    metadata.collections_queried.append(qdrant_service.legal_collection)
+                vector_chunks = self._convert_points(
+                    points.points,
+                    source_type=SourceType.LEGAL.value,
+                )
+            except Exception:
+                logger.exception("Legal vector retrieval failed")
+                if SourceType.LEGAL.value not in metadata.degraded_sources:
+                    metadata.degraded_sources.append(SourceType.LEGAL.value)
+
+        keyword_chunks = await self._keyword_section_hits(
+            filters=filters,
+            limit=limit,
+            metadata=metadata,
+            query=query,
+        )
+        return _merge_chunks(vector_chunks, keyword_chunks)
 
     async def _keyword_section_hits(
         self,

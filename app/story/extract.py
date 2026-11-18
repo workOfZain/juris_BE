@@ -47,6 +47,69 @@ class StoryExtractionError(ValueError):
     """The model did not return usable act JSON."""
 
 
+_SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+")
+_ACT_VERB = re.compile(
+    r"(?i)\b(?:attack\w*|stab\w*|held|hold\w*|restrain\w*|grabbed|pinned|"
+    r"took|taken|steal\w*|stole|stolen|snatch\w*|threaten\w*|intimidat\w*|"
+    r"died|death|kill\w*|murder\w*|shot|shoot\w*|beat\w*|struck|assault\w*|"
+    r"hurt\w*|lock\w*|paid|pay|cheat\w*|forg\w*)\b"
+)
+_ACTOR = re.compile(
+    r"\b([A-Z]|landlord|tenant|husband|wife|accused|complainant|he|she|they)\b"
+)
+_CONSEQUENCE = re.compile(r"(?i)\b(died|death|killed|injured)\b")
+
+
+def acts_from_story(story: str) -> list[ExtractedAct]:
+    """Split a narrative on sentences when the model does not answer.
+
+    Each act is the sentence that says what someone did. It is not an offence.
+    """
+    text = re.sub(r"\s+", " ", (story or "").strip())
+    if not text:
+        return []
+    sentences = [part.strip() for part in _SENTENCE_SPLIT.split(text) if part.strip()]
+    acts: list[ExtractedAct] = []
+    for sentence in sentences:
+        if not _ACT_VERB.search(sentence):
+            continue
+        actor_match = _ACTOR.search(sentence)
+        actor = actor_match.group(1) if actor_match else None
+        consequence = "death" if _CONSEQUENCE.search(sentence) else None
+        acts.append(
+            ExtractedAct(
+                act_id=f"act-{len(acts) + 1}",
+                actor=actor,
+                action=sentence.rstrip(".!?"),
+                consequence=consequence,
+                supporting_text=sentence,
+                relevant_people=[actor] if actor else [],
+            )
+        )
+    if not acts:
+        acts.append(
+            ExtractedAct(
+                act_id="act-1",
+                action=text[:400],
+                supporting_text=text[:400],
+            )
+        )
+    restraint = [
+        act for act in acts if re.search(r"(?i)\b(held|hold|restrain|grab|pinned)\b", act.action)
+    ]
+    violence = [
+        act for act in acts if re.search(r"(?i)\b(stab|attack|kill|died|shot|beat)\b", act.action)
+    ]
+    if restraint and violence:
+        restraint[0].relationships.append(
+            ActRelationship(
+                other_act_id=violence[0].act_id,
+                relationship="during the other act",
+            )
+        )
+    return acts
+
+
 async def extract_acts(
     llm: BaseLLM,
     story: str,

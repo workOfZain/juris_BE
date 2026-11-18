@@ -684,6 +684,7 @@ class RAGService:
 
         t_retrieve = time.perf_counter()
         retrieval_unavailable = False
+        retrieval_error_name = "Error"
         try:
             retrieval = await self._retriever.search(
                 query=search_query,
@@ -696,7 +697,7 @@ class RAGService:
                 filters=rewrite.filters,
                 prefer_legal_corpus=prefer_legal_corpus,
             )
-        except Exception:
+        except Exception as exc:
             logger.exception("Retrieval failed")
             retrieval_unavailable = True
             if document_task:
@@ -706,8 +707,9 @@ class RAGService:
                         "Document retrieval is temporarily unavailable. "
                         "Please try again shortly."
                     ),
-                )
+                ) from exc
             retrieval = None
+            retrieval_error_name = type(exc).__name__
         perf["retrieval_latency_ms"] = round(
             (time.perf_counter() - t_retrieve) * 1000,
             2,
@@ -719,7 +721,7 @@ class RAGService:
             retrieval = RetrievalOutcome(
                 chunks=[],
                 metadata=RetrievalMetadata(
-                    degraded_sources=["all"],
+                    degraded_sources=["retrieval", retrieval_error_name],
                 ),
             )
 
@@ -894,9 +896,16 @@ class RAGService:
             len(evidence_bundle.supporting()),
         )
 
-        from app.rag.answer_guard import currentness_disclosure, evidence_gap_answer
+        from app.rag.answer_guard import (
+            currentness_disclosure,
+            evidence_gap_answer,
+            retrieval_failure_answer,
+        )
 
-        gap = evidence_gap_answer(question, chunks)
+        gap = retrieval_failure_answer(
+            retrieval_metadata.degraded_sources,
+            has_chunks=bool(chunks),
+        ) or evidence_gap_answer(question, chunks)
         if gap and not document_qa_mode and not document_task:
             disclosure = currentness_disclosure(chunks)
             if disclosure and disclosure not in gap:
@@ -948,7 +957,11 @@ class RAGService:
 
             return self._finalize_response(
                 self._response_formatter.format(
-                    answer=missing_authority_answer(chunks),
+                    answer=retrieval_failure_answer(
+                        retrieval_metadata.degraded_sources,
+                        has_chunks=False,
+                    )
+                    or missing_authority_answer(chunks),
                     chunks=chunks,
                     retrieval_metadata=retrieval_metadata,
                     degraded_sources=retrieval_metadata.degraded_sources,

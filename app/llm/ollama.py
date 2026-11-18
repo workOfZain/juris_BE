@@ -61,10 +61,10 @@ class OllamaLLM(BaseLLM):
         self.client = httpx.AsyncClient(
             base_url=base_url or settings.LLM_URL,
             timeout=httpx.Timeout(
-                connect=connect,
-                read=max(read_timeout, 60),
-                write=connect,
-                pool=connect,
+                connect=max(connect, 120),
+                read=max(read_timeout, 3600),
+                write=max(connect, 120),
+                pool=max(connect, 120),
             ),
         )
         self._caps = ModelCapabilityRegistry.resolve(

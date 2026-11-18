@@ -2,7 +2,26 @@
 # Project Progress Log
 
 ## Last Updated
-Tuesday, Nov 17, 2026 — 19:10 (PKT)
+Wednesday, Nov 18, 2026 — 16:20 (PKT)
+
+## Local fixes after the live test (18 Nov)
+- A failed embedding no longer aborts search. Named sections still come back from Qdrant keyword lookup. `degraded_sources` includes `embeddings`. The reply says the library could not be searched, instead of saying the statute is absent.
+- Ollama embeddings try `/api/embed`, then `/api/embeddings` when that route is missing. Local embed and chat waits are at least one hour, so a slow local model is not cut off.
+- A vector-query error no longer skips the keyword lookup.
+- Story analysis no longer returns HTTP 500 when the model fails. Acts are taken from the sentences, each act is searched, and the reply says the model did not split the story. No offence or punishment is added.
+- Neo4j connects with a 2 second timeout. A graph walk gives up after 3 seconds and chat stays on Qdrant. A failed health check drops the driver so the next attempt can reconnect. Neo4j still has to be running on the server; this deploy does not start it.
+- Tests: `tests/test_retrieval_resilience.py`, `tests/test_story_analysis.py`, `tests/test_rag_phase1.py`, `tests/test_relational_retrieval.py`, `tests/test_legal_fail_closed.py`, `tests/test_story_llm_budget.py`.
+
+## Live test of app.juris.pk (18 Nov)
+- Login works after the token-column migration. Account role is lawyer. Sidebar shows 0 / 65.5K, which matches the 65,536 context window, not a monthly allowance.
+- `https://api.juris.pk/ready`: postgres, Qdrant (`http://localhost:6333`, `legal_documents`), and the embedding tag check are up. Chat model is local Ollama `deepseek-r1:14b`. Embeddings are `nomic-embed-text:latest`. Neo4j is configured and `ok` is false.
+- Every legal question returned zero chunks with `degraded_sources` `all` and `neo4j`. `all` is set only when the search call raises. That raise is the embedding step, before Qdrant's own try/except. The model was not called. Gaps for section 9999, PPC s.302, CrPC s.497, and PLD 1996 SC 1 are fail-closed, and they are not proof the text is missing from Qdrant.
+- Story analysis (stabbing narrative and a landlord lockout) returns HTTP 500 `Internal server error` in about one second. The story path calls the model immediately. That failure is not the friendly extraction message.
+- Matter "Sabeeh 406 case" has no documents. October chats did return prose for section 54-C. That path is not what runs today.
+
+## Production login (18 Nov)
+- Live sign-in on the server fails with `UndefinedColumnError`: `users.token_limit` does not exist. The running app selects `token_limit`, `tokens_used`, and `token_period_start`. Those columns are added by Alembic revision `e4b1a6c8d902` (revises `d91c8e7a2b44`). The deployed code is ahead of the database.
+- On the server, from `/opt/legal-ai/legal-chatbot` with the venv active: `alembic current`, confirm `alembic/versions/e4b1a6c8d902_add_user_token_quota.py` is present, then `alembic upgrade head`. Restart is not required for the missing columns; the next login uses the new columns. If that revision file is missing, deploy this repo’s `alembic/versions` before upgrading.
 
 ## Local model, no paid API (17 Nov)
 - Chat stays on local `deepseek-r1:32b`. Story extraction and counsel are unchanged. Legal answers still reason. Two-stage remains off because the model already thinks inside the one call.

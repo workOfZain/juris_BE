@@ -53,7 +53,9 @@ def test_online_timeout_does_not_inherit_local_30_minute_wait():
 
 def test_local_ollama_timeout_is_not_left_at_hosted_120s():
     assert effective_llm_timeout("ollama", 120) == 3600
+    assert effective_llm_timeout("ollama", 600) == 3600
     assert effective_llm_timeout("ollama", 1800) == 3600
+    assert effective_llm_timeout("ollama", 7200) == 7200
 
 
 def test_factory_builds_openai_adapter_against_hosted_api():

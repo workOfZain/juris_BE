@@ -195,12 +195,9 @@ def effective_llm_timeout(
         and configured_timeout in _LOCAL_TIMEOUT_SENTINELS
     ):
         return _ONLINE_DEFAULT_TIMEOUT
-    if not is_online_provider(provider) and (
-        configured_timeout <= _ONLINE_DEFAULT_TIMEOUT
-        or configured_timeout == 1800
-    ):
-        # Hosted .env (120s) or the old local default (1800s) is too short
-        # for DeepSeek R1 32B, which often thinks for many minutes.
+    if not is_online_provider(provider) and configured_timeout < _LOCAL_DEFAULT_TIMEOUT:
+        # A hosted .env (120s) or a shorter local cap cuts off DeepSeek R1
+        # while it is still thinking. Local chat waits at least an hour.
         return _LOCAL_DEFAULT_TIMEOUT
     return configured_timeout
 
