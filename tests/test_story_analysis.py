@@ -743,7 +743,7 @@ def test_story_record_keeps_the_section_the_gap_and_the_mention():
 
     record = story_record(_counsel_story())
     assert "stabbed B with a knife" in record
-    assert "Section 302 (supported)" in record
+    assert "Section 302 is supported by retrieved statutory text" in record
     assert "intended to cause death" in record
     assert "Stored link:" in record
     assert "MENTIONED" in record
@@ -875,3 +875,191 @@ async def test_story_analysis_searches_when_the_model_fails():
     assert result.llm_calls == 0
     assert len(result.acts) >= 4
     assert retriever.queries
+
+
+STABBING_STORY = "A stabbed B with a knife. B died the same night. C held B arms."
+
+
+def test_stabbing_story_does_not_connect_section_381_to_murder():
+    """Commentary that names section 381 beside the word murder is not the statute."""
+    from app.story.counsel import story_record
+    from app.story.present import story_chat_text
+    from app.story.schemas import IssueRetrieval, PreliminaryGraph, StoryAnalysisResult
+
+    commentary = (
+        "A note on homicide mentions section 381 of the P.P.C. beside a discussion of murder. "
+        "Section 300 of the P.P.C. is referred to as qatl-i-amd. "
+        "Section 304 of the P.P.C. is mentioned in the same note. "
+        "The statutory wording is not quoted."
+    )
+    hit = RetrievedSourceHit(
+        chunk_id="note-381",
+        score=0.4,
+        filename="commentary-homicide.txt",
+        analysis_text=commentary,
+        metadata={"document_type": "Research Paper", "page_number": 12},
+        search_query="murder",
+    )
+    issue = LegalIssue(
+        issue_id="issue-homicide",
+        description="Whether the death raises a homicide question.",
+        legal_concepts=["murder", "qatl-i-amd", "homicide"],
+        facts_missing=["A's intent is not stated."],
+    )
+    verified = verify_sections(issue, [hit])
+    by_section = {item.section: item for item in verified}
+    assert "381" in by_section
+    assert by_section["381"].evidence == EvidenceLabel.CANDIDATE
+    assert by_section["381"].concepts == []
+    assert "cannot yet be verified" in by_section["381"].reason
+    assert "murder" not in " ".join(by_section["381"].concepts)
+
+    result = StoryAnalysisResult(
+        story=STABBING_STORY,
+        acts=[
+            ExtractedAct(
+                act_id="act-1",
+                actor="A",
+                victim="B",
+                action="stabbed B with a knife",
+                consequence="B died the same night",
+                supporting_text="A stabbed B with a knife. B died the same night.",
+            )
+        ],
+        issues=[issue],
+        retrievals=[
+            IssueRetrieval(
+                issue_id=issue.issue_id,
+                sections=verified,
+                hits=[hit],
+            )
+        ],
+        graph=PreliminaryGraph(),
+        debug_text="",
+        llm_calls=1,
+        retrieval_latency_ms=0,
+        llm_latency_ms=0,
+    )
+    record = story_record(result)
+    visible = story_chat_text(result)
+    combined = f"{record}\n{visible}".casefold()
+    assert "connected concepts" not in combined
+    assert "connected to murder" not in combined
+    assert "cannot yet be verified" in combined
+    assert "commentary-homicide.txt" in combined
+    assert "page 12" in combined
+    assert "section 381" in combined
+    assert "murder" not in visible.casefold()
+
+
+def test_counsel_rejects_an_unverified_section_called_murder():
+    from app.story.counsel import _stays_on_record
+    from app.story.schemas import IssueRetrieval, PreliminaryGraph, StoryAnalysisResult, VerifiedSection
+
+    issue = LegalIssue(
+        issue_id="issue-homicide",
+        description="Whether the death raises a homicide question.",
+        legal_concepts=["murder"],
+    )
+    result = StoryAnalysisResult(
+        story=STABBING_STORY,
+        acts=[
+            ExtractedAct(
+                act_id="act-1",
+                actor="A",
+                victim="B",
+                action="stabbed B with a knife",
+            )
+        ],
+        issues=[issue],
+        retrievals=[
+            IssueRetrieval(
+                issue_id=issue.issue_id,
+                sections=[
+                    VerifiedSection(
+                        section="381",
+                        evidence=EvidenceLabel.CANDIDATE,
+                        concepts=[],
+                        chunk_ids=["note-381"],
+                        reason=(
+                            "the statutory text was not retrieved, so this "
+                            "section's applicability cannot yet be verified"
+                        ),
+                    )
+                ],
+                hits=[
+                    RetrievedSourceHit(
+                        chunk_id="note-381",
+                        score=0.4,
+                        filename="commentary-homicide.txt",
+                        analysis_text=(
+                            "A note mentions section 381 of the P.P.C. beside a discussion of murder."
+                        ),
+                        metadata={"document_type": "Research Paper", "page_number": 12},
+                        search_query="murder",
+                    )
+                ],
+            )
+        ],
+        graph=PreliminaryGraph(),
+        debug_text="",
+        llm_calls=1,
+        retrieval_latency_ms=0,
+        llm_latency_ms=0,
+    )
+    assert _stays_on_record(
+        "Section 381 (Candidate): Connected to murder. The record mentions it.",
+        result,
+    ) is False
+
+
+@pytest.mark.asyncio
+async def test_stabbing_story_looks_up_each_candidate_statute():
+    from app.story.retrieve import retrieve_issues
+
+    commentary = (
+        "A note on homicide mentions section 381 of the P.P.C. beside a discussion of murder. "
+        "Section 300 of the P.P.C. is referred to as qatl-i-amd."
+    )
+
+    class RecordingRetriever(BaseRetriever):
+        def __init__(self) -> None:
+            self.filters: list[dict | None] = []
+
+        async def search(self, *, query: str, user_id: str, **kwargs) -> RetrievalOutcome:
+            del user_id
+            self.filters.append(kwargs.get("filters"))
+            return RetrievalOutcome(
+                chunks=[
+                    RetrievedChunk(
+                        id="note-381",
+                        score=0.4,
+                        text=commentary,
+                        filename="commentary-homicide.txt",
+                        title="note",
+                        document_type="Research Paper",
+                        sections=["381", "300"],
+                        page_number=12,
+                        source="legal_corpus",
+                    )
+                ],
+                metadata=RetrievalMetadata(),
+            )
+
+    issue = LegalIssue(
+        issue_id="issue-homicide",
+        description="Whether the death raises a homicide question.",
+        legal_concepts=["murder", "qatl-i-amd"],
+    )
+    retriever = RecordingRetriever()
+    retrievals, _elapsed = await retrieve_issues(retriever, [issue], user_id="user-1")
+    looked_up = [item for item in retriever.filters if item and item.get("section")]
+    assert {"section": "381"} in looked_up or any(
+        item.get("section") in {"381", "300"} for item in looked_up if item
+    )
+    sections = {item.section: item for item in retrievals[0].sections}
+    if "381" in sections:
+        assert sections["381"].concepts == []
+        assert sections["381"].evidence != EvidenceLabel.SUPPORTED
+        assert "cannot yet be verified" in sections["381"].reason
+

@@ -25,13 +25,14 @@ gaps from memory. Do not decide guilt, the offence, or the sentence.
 Write a case note:
 - Facts, as stated
 - Issues
-- For each listed section: whether the record supports it or only discusses
-  it, the ingredients the passage states, why it may apply to these facts,
-  and any judgment only with the stored relationship. A mention is not a
-  holding. A candidate is not a concluded offence. If the record says the
-  statutory text was not retrieved, say that before discussing the passage.
+- For each listed section: a candidate is not an offence and is not
+  applicable. If the record says the statutory text was not retrieved, say
+  that applicability cannot yet be verified, and do not connect that section
+  to an offence, a title, or a punishment. Explain ingredients or relevance
+  only for a section the record marks as supported by retrieved statutory
+  text, and only in the passage's own words. A mention is not a holding.
   Do not present commentary, a journal note, or a research paper as the
-  statute.
+  statute. Name the file and page the record gives for each section.
 - Missing facts
 - What remains uncertain, including where no judgment is tied to the section
 
@@ -112,6 +113,8 @@ def _stays_on_record(answer: str, result: StoryAnalysisResult) -> bool:
         return False
     if _unsupported_ingredient(answer, record):
         return False
+    if _candidate_called_an_offence(answer, result):
+        return False
     return not _unsupported_proposition(
         answer,
         _passage_text(result),
@@ -134,9 +137,42 @@ _OFFENCE_CLAIM = re.compile(
     r"(?i)\b(?:guilty of|offence of|offense of|amounts to|constitutes|"
     r"committed murder|is murder|culpable homicide)\b"
 )
+_SECTION_OFFENCE = re.compile(
+    r"(?i)\bsection\s+(\d{1,4}(?:\s*[-–]\s*[a-z])?)"
+    r".{0,70}\b(?:is|punishes|deals with|covers|constitutes|amounts to)\s+"
+    r"(?:a\s+|the\s+)?(murder|qatl[\w-]*|homicide|theft|robbery)\b"
+)
+_CONNECTED_OFFENCE = re.compile(
+    r"(?i)\b(?:connected|associated|relates|related)\s+to\s+"
+    r"(?:the\s+)?(murder|qatl[\w-]*|homicide|theft|robbery)\b"
+)
 _INGREDIENT_CLAIM = re.compile(
     r"(?i)\b(?:ingredients?\s+(?:are|include)|requirement of)\b(.{0,160})"
 )
+
+
+def _candidate_called_an_offence(answer: str, result: StoryAnalysisResult) -> bool:
+    """A candidate section has no offence name until its statute is retrieved."""
+    supported = {
+        item.section
+        for retrieval in result.retrievals
+        for item in retrieval.sections
+        if item.evidence == EvidenceLabel.SUPPORTED
+    }
+    for match in _SECTION_OFFENCE.finditer(answer):
+        number = match.group(1)
+        if number and number not in supported:
+            return True
+    if _CONNECTED_OFFENCE.search(answer) is None:
+        return False
+    mentioned = set(extract_sections(answer))
+    if any(section not in supported for section in mentioned):
+        return True
+    return not mentioned and any(
+        item.evidence != EvidenceLabel.SUPPORTED
+        for retrieval in result.retrievals
+        for item in retrieval.sections
+    )
 
 
 def _unsupported_proposition(answer: str, passages: str, facts: str) -> bool:
@@ -243,11 +279,21 @@ def _issue_record(issue: LegalIssue, retrieval: IssueRetrieval | None) -> list[s
         lines.append("No stored provision is tied to this issue.")
         return lines
     for item in retrieval.sections:
-        lines.append(
-            f"Section {item.section} ({item.evidence.value}). "
-            f"Connected concepts: {', '.join(item.concepts) or 'none stated'}. "
-            f"Why the record includes it: {item.reason or 'the passage connects the section to the concept.'}"
-        )
+        source = _source_label(retrieval, item.section)
+        if item.evidence == EvidenceLabel.SUPPORTED:
+            concepts = ", ".join(item.concepts) or "none stated in the provision"
+            lines.append(
+                f"Section {item.section} is supported by retrieved statutory text. "
+                f"Words in that text: {concepts}. "
+                f"Source: {source}."
+            )
+        else:
+            lines.append(
+                f"Section {item.section} is a candidate only. "
+                "The statutory text was not retrieved, so its applicability "
+                "cannot yet be verified. Do not connect it to an offence. "
+                f"Source of the mention: {source}."
+            )
         cases = [
             case
             for case in retrieval.applied_cases
@@ -285,7 +331,7 @@ def _issue_record(issue: LegalIssue, retrieval: IssueRetrieval | None) -> list[s
         kind = _hit_authority(passage_hit)
         lines.append(
             "Passage ("
-            f"{kind}; file {passage_hit.filename or 'not named'}; "
+            f"{kind}; {_source_label_from_hit(passage_hit)}; "
             "commentary is not the statute): "
             f"{passage}"
         )
@@ -297,6 +343,30 @@ def _issue_record(issue: LegalIssue, retrieval: IssueRetrieval | None) -> list[s
                 "consolidated status is unverified."
             )
     return lines
+
+
+def _source_label(retrieval: IssueRetrieval, section: str) -> str:
+    for hit in retrieval.hits:
+        if any(
+            hit.chunk_id in item.chunk_ids and item.section == section
+            for item in retrieval.sections
+        ):
+            return _source_label_from_hit(hit)
+    return "source document not named"
+
+
+def _source_label_from_hit(hit: RetrievedSourceHit) -> str:
+    name = hit.filename or str(hit.metadata.get("filename") or "source document not named")
+    page = hit.metadata.get("page_number")
+    section = hit.metadata.get("section") or (
+        ", ".join(str(item) for item in hit.sections[:3]) if hit.sections else ""
+    )
+    parts = [f"file {name}"]
+    if page not in (None, ""):
+        parts.append(f"page {page}")
+    if section:
+        parts.append(f"section {section}")
+    return ", ".join(parts)
 
 
 def _passage_for_section(

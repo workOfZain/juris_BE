@@ -89,18 +89,13 @@ def verify_sections(
                 concepts = _concepts_in(local, issue.legal_concepts)
                 if not concepts:
                     continue
-                evidence = EvidenceLabel.CANDIDATE
-                reason = (
-                    "the passage names this section beside the concept; "
-                    "the statutory text was not retrieved"
-                )
                 _keep_section(
                     found,
                     strength,
                     section=section,
-                    evidence=evidence,
-                    reason=reason,
-                    concepts=concepts,
+                    evidence=EvidenceLabel.CANDIDATE,
+                    reason=_unverified_reason(),
+                    concepts=[],
                     hit=hit,
                     punishment=False,
                 )
@@ -110,12 +105,10 @@ def verify_sections(
             punishment = _PUNISHMENT.search(window) is not None
             if not concepts and punishment:
                 concepts = _concepts_in(previous, issue.legal_concepts)
-            neighbor_only = False
             if not concepts and len(_LABELED.findall(window)) <= 2:
                 nxt = _next_sentence(text, match.start())
                 if nxt and not _section_ids(nxt):
                     concepts = _concepts_in(nxt, issue.legal_concepts)
-                    neighbor_only = bool(concepts)
             if not concepts:
                 continue
             scope = window
@@ -137,23 +130,20 @@ def verify_sections(
             if linked:
                 evidence = EvidenceLabel.SUPPORTED
                 reason = link_reason
+                stored_concepts = concepts
             else:
                 evidence = EvidenceLabel.CANDIDATE
-                reason = (
-                    "a neighboring sentence ties this section to the concept; "
-                    "the statutory text was not retrieved"
-                    if neighbor_only
-                    else link_reason
-                )
+                reason = f"{_unverified_reason()} {link_reason}"
+                stored_concepts = []
             _keep_section(
                 found,
                 strength,
                 section=section,
                 evidence=evidence,
                 reason=reason,
-                concepts=concepts,
+                concepts=stored_concepts,
                 hit=hit,
-                punishment=punishment,
+                punishment=punishment and linked,
             )
 
     ranked = sorted(
@@ -312,9 +302,18 @@ def _keep_section(
         return
     if hit.chunk_id not in current.chunk_ids:
         current.chunk_ids.append(hit.chunk_id)
+    if evidence != EvidenceLabel.SUPPORTED:
+        return
     for concept in concepts:
         if concept not in current.concepts:
             current.concepts.append(concept)
+
+
+def _unverified_reason() -> str:
+    return (
+        "the statutory text was not retrieved, so this section's "
+        "applicability cannot yet be verified"
+    )
 
 
 def _issue_is_about_aside(issue: LegalIssue) -> bool:

@@ -98,7 +98,6 @@ def _issue_lines(issue: LegalIssue, retrieval) -> list[str]:
         return lines
     if issue.facts_missing:
         lines.append("Missing facts: " + " ".join(issue.facts_missing))
-    lines.append("Concepts: " + ", ".join(issue.legal_concepts) + ".")
     lines.append("Search: " + " | ".join(retrieval.search_queries))
     relevant = retrieval.sections
     if not relevant:
@@ -107,15 +106,29 @@ def _issue_lines(issue: LegalIssue, retrieval) -> list[str]:
         lines.append("")
         return lines
     for item in relevant:
-        cases = [
-            case.label
-            for case in retrieval.applied_cases
-            if case.section == item.section
-        ]
-        case_text = ", ".join(cases) or "none tied to this section"
-        lines.append(
-            f"- Section {item.section} ({item.evidence.value}). Cases: {case_text}."
+        source = ""
+        hit = next(
+            (
+                candidate
+                for candidate in retrieval.hits
+                if candidate.chunk_id in item.chunk_ids
+            ),
+            None,
         )
+        if hit is not None:
+            page = hit.metadata.get("page_number")
+            page_text = f", page {page}" if page not in (None, "") else ""
+            source = f" Source: {hit.filename or 'unnamed file'}{page_text}."
+        if item.evidence.value == "supported":
+            lines.append(
+                f"- Section {item.section} is supported by retrieved statutory text.{source}"
+            )
+        else:
+            lines.append(
+                f"- Section {item.section} is a candidate only. "
+                "Its applicability cannot yet be verified because the statutory "
+                f"text was not retrieved.{source}"
+            )
     if relevant and not any(
         item.evidence.value == "supported" for item in relevant
     ):

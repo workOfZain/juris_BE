@@ -2,7 +2,58 @@
 # Project Progress Log
 
 ## Last Updated
-Wednesday, Nov 18, 2026 — 16:20 (PKT)
+Wednesday, Nov 18, 2026 — 17:45 (PKT)
+
+## Current State
+- Section 302 chat retrieval is unchanged. The last live answer used `pakistan-code/ppc.pdf` pages 106–110, with empty `degraded_sources`. Neo4j health was true. Embeddings and the Qdrant collection are unchanged.
+- Story analysis no longer copies an issue word such as “murder” onto a section whose statute was not retrieved. Section 381 stays a candidate, with no offence attached, and the reply says applicability cannot yet be verified. Each candidate gets a second lookup for its own statutory text before counsel explains it. The counsel record names the file and page.
+- A counsel sentence that says an unverified section is “connected to murder” is discarded. The fallback story text does not make that association.
+
+## What Was Done This Session
+- The incorrect “Section 381 is connected to murder” line was produced in story verification, then repeated by counsel. `verify_sections` attached the homicide issue’s concept “murder” to any nearby section number, including 381, even when `statutory_linkage` was false. Counsel printed that as “Connected concepts: murder.” The section-302 chat path, Neo4j settings, and embeddings were not the cause and were not changed.
+- Candidate sections now keep an empty concept list and the reason that applicability cannot yet be verified. Offence words are stored only when the retrieved window is the provision.
+- After the first story search, each candidate is looked up again with `filters={"section": "<number>"}` through the existing retriever. Only a hit that passes `statutory_linkage` is added, and verification runs again.
+- The counsel record and the fallback story text name the file and page, and they keep a candidate separate from a supported provision. A model answer that connects an unverified section to murder, qatl, homicide, theft, or robbery is rejected.
+- Regression: `test_stabbing_story_does_not_connect_section_381_to_murder`, `test_counsel_rejects_an_unverified_section_called_murder`, and `test_stabbing_story_looks_up_each_candidate_statute`.
+- Tests: `tests/test_story_analysis.py`, `tests/test_legal_fail_closed.py`, `tests/test_retrieval_resilience.py` — 61 passed.
+
+## In Progress / Half Done
+- This grounding fix is local. It is not on https://app.juris.pk/ until the next upload.
+
+## Next Steps (Do This First When You Return)
+1. Deploy this build and retest the stabbing story on the live site. Section 381 must not be described as murder, and sections 300 and 304 must say applicability cannot yet be verified unless their statutory text is actually retrieved.
+2. Leave the working section 302 retrieval as it is unless that live retest regresses.
+
+## Known Issues / Blockers
+- The live stabbing answer from 17:22 still has the old 381/murder wording until this build is deployed.
+- Clause (b) of the live section 302 answer still says proof is “under the provisions of the section” and does not name section 304. That retrieval path was left unchanged.
+
+## Key Decisions & Context
+- Offence concepts are taken only from a window `statutory_linkage` accepts. A commentary mention can keep the section number as a candidate. It cannot supply the offence.
+- The extra statute lookup is only on the story path and uses the retriever’s existing section filter. It does not change how a direct section 302 question is searched.
+
+## Live retest (18 Nov, 17:22)
+- Neo4j health is now true. Qdrant and embeddings are up. Chat model is still local `deepseek-r1:14b`.
+- Section 302 returned HTTP 200 in about 1 minute 54 seconds. Five chunks, all from `pakistan-code/ppc.pdf` pages 106-110. `degraded_sources` is empty. The answer keeps the under-review disclosure and separates clause (a) death as qisas, clause (b) death or imprisonment for life as ta'zir, and clause (c) imprisonment up to 25 years. Clause (b) says the proof is "under the provisions of the section" and does not name section 304.
+- A stabbing story returned HTTP 200 in about 2 minutes 5 seconds, 19 chunks, no degraded source. It does not find guilt. It lists sections 381, 300, and 304 as candidates and says the statutory text was not retrieved. Section 381 is described as connected to murder.
+
+## Live retest (18 Nov, 17:02)
+- Embeddings are working. Qdrant returned Pakistan Code passages. Neo4j health is still false, and answers still list `neo4j` as degraded.
+- Imaginary section 9999 returned in 18 seconds with 8 chunks and did not call the model. It says the operative text of section 9999 was not retrieved. The hits were other Code pages, including CrPC and PPC.
+- Section 302 returned in about 2 minutes 10 seconds, HTTP 200, 5 chunks, model `deepseek-r1:14b`. The answer carries the under-review disclosure. It rewrites the punishments: "death by imprisonment for life" as ta'zir, and it puts the section 304 proof condition on the 25-year term.
+- A stabbing story was sent. The browser connection dropped after about two minutes, so that reply was not confirmed.
+
+## Live retest (18 Nov, 16:41)
+- Neo4j health is still false. Qdrant and the embedding tag check are up. Chat model setting is still `deepseek-r1:14b`.
+- Section 9999 still says the library could not be searched. Embeddings are still failing, so the model is not called.
+- Section 302 now returns HTTP 503 in about 8 seconds: "The configured chat model is not available." Ollama answered 404 or a bad request for `deepseek-r1:14b`. Retrieval got far enough to call the model. The punishment text is not shown.
+- The stabbing story returns 200. Acts are A stabbed B, B died, and C held B. It says no stored provision is tied to the homicide issue and does not state guilt or a punishment.
+
+## Live retest (18 Nov, 16:28)
+- The new build is on https://app.juris.pk/. Postgres and Qdrant are up. Neo4j `ok` is still false. Chat model is local `deepseek-r1:14b`.
+- Section 9999 returns the search-failure sentence in about 14 seconds. `degraded_sources` is `embeddings` and `neo4j`. The model is not called.
+- Section 302 returns HTTP 503 in about 10 seconds: "The assistant is temporarily unavailable." That message is the model-call failure, so retrieval got far enough to call `deepseek-r1:14b`, and Ollama did not return an answer. It is not the one-hour timeout.
+- A landlord lockout story returns 200 in about 1.4 seconds. The model did not split it. Acts are the tenant paying rent and the landlord locking the shop. No offence or punishment is stated. No passages were attached, because embeddings failed.
 
 ## Local fixes after the live test (18 Nov)
 - A failed embedding no longer aborts search. Named sections still come back from Qdrant keyword lookup. `degraded_sources` includes `embeddings`. The reply says the library could not be searched, instead of saying the statute is absent.
@@ -52,7 +103,7 @@ Wednesday, Nov 18, 2026 — 16:20 (PKT)
 - Ollama payload sets `temperature` and `num_predict` only. It does not set `num_ctx`.
 - Neo4j has no index on `section`, `statute`, `citation`, or `qdrant_point_id`. Citation walks were about 500–600ms, and verified `MENTIONS` edges are gone, so many walks add no authority.
 
-## Current State
+## Earlier snapshot (21 Oct)
 - `/ready` on 21 Oct: Postgres, Qdrant, embeddings, and Neo4j were up. Chat model remains Ollama `deepseek-r1:32b`. API is uvicorn on port 8001. Port 8000 is legal-gpt
 - `/api/v1/chat` uses `RAGService.execute`. Qdrant search runs first. `RAGService._with_graph_records` then calls `legal_graph.related`, fetches those Qdrant points, and merges chunks whose text supports the path. `PromptBuilder._format_source_block` writes `relation_reason` into the prompt as "Why this source is included"
 - A named enactment now limits the graph walk to `Section.statute` (`ppc`, `crpc`, `cpc`, or the lower-case title). A case path enters the prompt only when the passage names that case and is about the linked section

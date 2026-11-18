@@ -16,6 +16,7 @@ from app.rag.legal_entities import (
     named_enactment,
     normalized_passage,
     passage_conflicts_with_enactment,
+    statutory_linkage,
 )
 from app.rag.models import RetrievedChunk
 from app.rag.repository import BaseRetriever
@@ -23,6 +24,7 @@ from app.rag.section_ids import canonical_section_id
 from app.story.issues import discovery_queries
 from app.story.schemas import (
     ActRetrieval,
+    EvidenceLabel,
     ExtractedAct,
     IssueRetrieval,
     LegalIssue,
@@ -117,6 +119,19 @@ async def retrieve_issues(
                 retriever,
                 by_issue[item.issue_id],
                 item,
+            )
+            for item in retrievals
+            if item.sections and item.issue_id in by_issue
+        ]
+    )
+    await asyncio.gather(
+        *[
+            _fetch_operative_text(
+                retriever,
+                by_issue[item.issue_id],
+                item,
+                user_id=user_id,
+                semaphore=semaphore,
             )
             for item in retrievals
             if item.sections and item.issue_id in by_issue
@@ -474,6 +489,64 @@ async def _retrieve_act(
     )
 
 
+async def _fetch_operative_text(
+    retriever: BaseRetriever,
+    issue: LegalIssue,
+    retrieval: IssueRetrieval,
+    *,
+    user_id: str,
+    semaphore: asyncio.Semaphore,
+) -> None:
+    """Look up each candidate's own statutory wording before counsel explains it.
+
+    A section number found in commentary stays a candidate until this lookup
+    returns the provision. The section-302 chat path is not involved.
+    """
+    missing = [
+        item.section
+        for item in retrieval.sections
+        if item.evidence != EvidenceLabel.SUPPORTED
+    ]
+    if not missing:
+        return
+    added = False
+    for section in missing:
+        query = (
+            f"section {section} of the Pakistan Penal Code "
+            "operative text whoever shall be punished"
+        )
+        try:
+            chunks = await _search(
+                retriever,
+                query,
+                user_id=user_id,
+                limit=4,
+                semaphore=semaphore,
+                filters={"section": section},
+            )
+        except Exception:
+            logger.exception("operative text lookup failed for section %s", section)
+            continue
+        retrieval.search_queries.append(query)
+        for chunk in chunks:
+            hit = _hit_from_chunk(chunk, query)
+            linked, _reason = statutory_linkage(
+                document_type=str(hit.metadata.get("document_type") or ""),
+                text=hit.analysis_text or hit.text_excerpt,
+                section=section,
+                law_name=str(hit.metadata.get("law_name") or "") or None,
+                year=hit.metadata.get("year") if isinstance(hit.metadata.get("year"), int) else None,
+                filename=hit.filename,
+            )
+            if not linked:
+                continue
+            if not any(existing.chunk_id == hit.chunk_id for existing in retrieval.hits):
+                retrieval.hits.append(hit)
+            added = True
+    if added:
+        retrieval.sections = verify_sections(issue, retrieval.hits)
+
+
 async def _search(
     retriever: BaseRetriever,
     query: str,
@@ -481,6 +554,7 @@ async def _search(
     user_id: str,
     limit: int,
     semaphore: asyncio.Semaphore,
+    filters: dict[str, str] | None = None,
 ) -> list[RetrievedChunk]:
     async with semaphore:
         outcome = await retriever.search(
@@ -489,6 +563,7 @@ async def _search(
             task="legal_research",
             prefer_legal_corpus=True,
             limit=limit,
+            filters=filters,
         )
     return list(outcome.chunks)
 
@@ -574,6 +649,7 @@ def _metadata(chunk: RetrievedChunk) -> dict[str, object]:
         "source": chunk.source,
         "source_type": chunk.source_type,
         "source_reference": chunk.source_reference,
+        "page_number": chunk.page_number,
         "relation_kind": chunk.relation_kind,
         "relation_reason": chunk.relation_reason,
         "relevance_score": chunk.relevance_score,
